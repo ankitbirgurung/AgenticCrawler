@@ -10,6 +10,15 @@ and the cached pattern fails validation, the LLM re-learns it.
 pip install -r requirements.txt
 # Start LM Studio, load a small non-reasoning instruct model
 # (e.g. Qwen2.5-3B-Instruct), start the local server on :1234
+# Personally tested it on Qwen3.5 4B, you can try with smaller models
+# The Logic is Very Simple. It looks for Scrapping Pattern Matching if it exists. 
+# Uses it without using LLM
+# If it Fails: Uses LLM to extract the Pattern.
+# Uses the Pattern to Extract the Page.
+# It works Universally. Since it does the pattern Matching in realtime.
+# Since I'm from Nepal, I've tested it on Nepalese Newspapers. 
+
+# I am Fully Aware of Clipping Issues(Generating Clipped News on some Sites)
 
 ## Usage
 python agentic_crawler.py https://example.com/some-article
