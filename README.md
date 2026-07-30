@@ -6,6 +6,8 @@ in ChromaDB, and reuses it for subsequent articles on the same domain —
 zero LLM calls on cache hits. Patterns self-heal: if a site redesigns
 and the cached pattern fails validation, the LLM re-learns it.
 
+USE: %run search_agent.py "Balen Shah Saptari incident Sudan Gurung" --news --freshness w --max-results 10
+
 ## Setup
 pip install -r requirements.txt
 # Start LM Studio, load a small non-reasoning instruct model
