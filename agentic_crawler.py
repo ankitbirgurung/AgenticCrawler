@@ -130,6 +130,17 @@ def find_candidates(soup, min_words=80):
     return candidates[:12]  # cap so the LLM prompt stays small
 
 
+def _css_escape(token):
+    """
+    Escape a raw class/id token so it's treated as a literal string by
+    the CSS selector engine, not parsed as selector syntax. Needed for
+    Tailwind-style utility classes like 'sm:gap-6' or 'hover:bg-blue-600'
+    — the colon would otherwise be read as the start of a pseudo-class
+    (':hover', ':nth-child()', ...) and raise SelectorSyntaxError.
+    """
+    return re.sub(r"([^a-zA-Z0-9_-])", r"\\\1", token)
+
+
 def best_selector(node, soup):
     """
     Build a CSS selector preferring RARE classes (semantic ones like
@@ -137,15 +148,20 @@ def best_selector(node, soup):
     """
     node_id = node.get("id", "")
     if node_id:
-        return f"#{node_id}"
+        return f"#{_css_escape(node_id)}"
     classes = node.get("class", [])
     if not classes:
         return node.name
-    counts = {c: len(soup.select(f".{c}")) for c in classes}
+    # Count via BeautifulSoup's own class matching, not soup.select() —
+    # find_all(class_=...) does a literal attribute match and never
+    # touches the CSS selector parser, so odd characters are harmless here.
+    counts = {c: len(soup.find_all(class_=c)) for c in classes}
     best = min(classes, key=lambda c: counts[c])
-    sel = f"{node.name}.{best}"
+    sel = f"{node.name}.{_css_escape(best)}"
     # if even the rarest class is common, use the full class chain
-    return sel if len(soup.select(sel)) <= 3 else "." + ".".join(classes)
+    if len(soup.select(sel)) <= 3:
+        return sel
+    return node.name + "." + ".".join(_css_escape(c) for c in classes)
 
 
 # ----------------------------------------------------------------------
