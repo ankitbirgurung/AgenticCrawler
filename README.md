@@ -27,3 +27,5 @@ python agentic_crawler.py https://example.com/some-article
 python agentic_crawler.py --list     # show learned patterns
 python agentic_crawler.py --force <url>   # re-learn a domain
 python agentic_crawler.py --flush    # wipe the database
+
+if the site fights back use Scrapper_self_healing.ipynb and i'm using openthinker-agent-v1-sft in LM STUDIO
