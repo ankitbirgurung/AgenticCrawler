@@ -18,12 +18,14 @@ func briefing(topic string, max, budget int) string {
 	seen := map[string]bool{}
 	var stories []storyItem
 	var unique []newsHit
+	opaqueByURL := map[string]bool{}
 	for _, h := range hits {
 		key := strings.ToLower(strings.TrimSpace(h.URL))
 		if key == "" || seen[key] {
 			continue
 		}
 		seen[key] = true
+		opaqueByURL[key] = h.Opaque
 		unique = append(unique, h)
 		source := h.Outlet
 		if source == "" {
@@ -47,9 +49,13 @@ func briefing(topic string, max, budget int) string {
 		for o := range c.Outlets {
 			outlets = append(outlets, o)
 		}
-		sb.WriteString(fmt.Sprintf("\n%s. %s\n    %d outlets, first seen %s\n    %s\n",
-			id, c.Representative, len(outlets), first, bestClusterURL(c.URLs)))
 		clusterURL := bestClusterURL(c.URLs)
+		flag := ""
+		if opaqueByURL[strings.ToLower(clusterURL)] {
+			flag = " [opaque engine redirect - not directly readable]"
+		}
+		sb.WriteString(fmt.Sprintf("\n%s. %s\n    %d outlets, first seen %s\n    %s%s\n",
+			id, c.Representative, len(outlets), first, clusterURL, flag))
 		detail := c.Representative + "\n" + clusterURL + "\n" + strings.Join(outlets, ", ")
 		rememberDetail(id, detail)
 	}
@@ -95,12 +101,12 @@ func researchTopic(topic string, count, budget int) string {
 	// first when the search returned both kinds.
 	var ordered []newsHit
 	for _, h := range hits {
-		if !strings.Contains(strings.ToLower(h.URL), "news.google.com/rss") {
+		if !h.Opaque {
 			ordered = append(ordered, h)
 		}
 	}
 	for _, h := range hits {
-		if strings.Contains(strings.ToLower(h.URL), "news.google.com/rss") {
+		if h.Opaque {
 			ordered = append(ordered, h)
 		}
 	}

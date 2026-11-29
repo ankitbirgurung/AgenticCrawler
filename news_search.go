@@ -113,6 +113,7 @@ type newsHit struct {
 	Outlet  string
 	Time    time.Time
 	PubDate string
+	Opaque  bool // engine gave a redirect URL that cannot be read directly
 }
 
 func fetchRSSItems(endpoint, source string, attempts int) ([]rssItem, error) {
@@ -236,15 +237,18 @@ func searchNewsHits(query string, engines []string, since time.Time, lang, regio
 		for _, it := range r.items {
 			title := strings.TrimSpace(it.Title)
 			link := rssItemLink(it)
+			opaque := false
 			if r.source == "bing" {
 				link = bingRealLink(link)
 			} else if r.source == "google" {
-				link = googleRealLink(link, it.Description)
+				unwrapped := googleRealLink(link, it.Description)
+				opaque = unwrapped == link // redirect still unresolved
+				link = unwrapped
 			}
 			if title == "" || link == "" {
 				continue
 			}
-			h := newsHit{Title: title, URL: link, Source: r.source, PubDate: strings.TrimSpace(it.PubDate)}
+			h := newsHit{Title: title, URL: link, Source: r.source, PubDate: strings.TrimSpace(it.PubDate), Opaque: opaque}
 			if h.Time, _ = parseFeedTime(h.PubDate); h.Time.IsZero() {
 				if it.Description != "" {
 					h.Time, _ = parseFeedTime(it.Description)
@@ -313,12 +317,16 @@ func searchNews(query string, engines []string, since time.Time, lang, region st
 		if rel := relativeTime(h.Time); rel != "" {
 			sb.WriteString(" (published " + rel + ")")
 		}
-		sb.WriteString("\n    " + h.URL + "\n")
+		sb.WriteString("\n    " + h.URL)
+		if h.Opaque {
+			sb.WriteString(" [opaque engine redirect - cannot be read directly; use search_news(engines=\"bing\") or list_site_news(url=<outlet>) for a direct URL]")
+		}
+		sb.WriteString("\n")
 	}
 	if len(warnings) > 0 {
 		sb.WriteString(renderWarningsLine(warnings))
 	}
-	sb.WriteString("\nnext: research(topic=\"" + query + "\") or briefing(topic=\"" + query + "\")")
+	sb.WriteString("\nnext: research(topic=\"" + query + "\") or briefing(topic=\"" + query + "\") (use a non-opaque URL for read_page)")
 	recordSearchHistory(hits, query)
 	return sb.String(), nil
 }
