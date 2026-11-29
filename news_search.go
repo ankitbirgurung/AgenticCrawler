@@ -78,6 +78,34 @@ func googleRealLink(link, description string) string {
 	return link
 }
 
+// querySiteHost extracts a generic search-engine "site:" operator so the tool
+// still honours it when an engine's RSS endpoint ignores the operator itself.
+func querySiteHost(query string) string {
+	for _, tok := range strings.Fields(query) {
+		if !strings.HasPrefix(strings.ToLower(tok), "site:") {
+			continue
+		}
+		raw := strings.Trim(strings.TrimSpace(tok[5:]), `"'`)
+		raw = strings.TrimPrefix(raw, "www.")
+		if u, err := url.Parse("https://" + raw); err == nil && u.Hostname() != "" {
+			return strings.ToLower(u.Hostname())
+		}
+	}
+	return ""
+}
+
+func hostMatchesSite(rawURL, site string) bool {
+	if site == "" {
+		return true
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+	return h == site || strings.HasSuffix(h, "."+site)
+}
+
 type newsHit struct {
 	Title   string
 	URL     string
@@ -179,6 +207,7 @@ func searchNewsHits(query string, engines []string, since time.Time, lang, regio
 	if query == "" {
 		return nil, nil, fmt.Errorf("empty query")
 	}
+	siteHost := querySiteHost(query)
 	type result struct {
 		source string
 		items  []rssItem
@@ -230,8 +259,26 @@ func searchNewsHits(query string, engines []string, since time.Time, lang, regio
 			hits = append(hits, h)
 		}
 	}
-	if len(hits) == 0 && len(warnings) > 0 {
-		return nil, warnings, fmt.Errorf("no results: %s", strings.Join(warnings, " | "))
+	if siteHost != "" {
+		// News engines often wrap URLs in redirects, so also accept an outlet
+		// whose name matches the requested site (parsed from the title).
+		brand := strings.Split(siteHost, ".")[0]
+		filtered := hits[:0]
+		for _, h := range hits {
+			if hostMatchesSite(h.URL, siteHost) ||
+				(brand != "" && strings.Contains(strings.ToLower(h.Outlet), brand)) {
+				filtered = append(filtered, h)
+			}
+		}
+		hits = filtered
+	}
+	if len(hits) == 0 {
+		if siteHost != "" {
+			return nil, warnings, fmt.Errorf("no results on %s; try engines=\"google,bing\" or a broader query", siteHost)
+		}
+		if len(warnings) > 0 {
+			return nil, warnings, fmt.Errorf("no results: %s", strings.Join(warnings, " | "))
+		}
 	}
 	// Newest first; undated items fall to the end but keep their input order.
 	sort.SliceStable(hits, func(i, j int) bool {

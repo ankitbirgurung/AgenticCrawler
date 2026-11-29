@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"unicode/utf16"
 )
 
 type rpcRequest struct {
@@ -310,7 +312,16 @@ func handleToolsCall(params json.RawMessage, ctx context.Context) toolResult {
 		}
 		out, err := pageToMarkdown(raw, args)
 		if err != nil {
-			return textResult("read_page failed: "+err.Error(), true)
+			msg := "read_page failed: " + err.Error()
+			if strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "HTTP 429") {
+				host := ""
+				if parsed, pe := url.Parse(raw); pe == nil {
+					host = parsed.Hostname()
+				}
+				siteHost := strings.TrimPrefix(host, "www.")
+				msg += fmt.Sprintf("\nnext: search_news(query=\"site:%s today\", engines=\"google,bing\") or briefing(topic=\"...\") - this URL is blocked by the site, try another", siteHost)
+			}
+			return textResult(msg, true)
 		}
 		offset := argInt(args, "offset", 0)
 		runes := []rune(out)
@@ -374,12 +385,37 @@ func safeHandle(req rpcRequest) (res any, rerr *rpcError) {
 	return handle(req)
 }
 
+// asciiJSON emits JSON with all non-ASCII characters as \uXXXX escapes. Some
+// MCP hosts decode stdio as the system ANSI codepage and otherwise display
+// UTF-8 text as mojibake. \u escapes are pure ASCII and decode correctly in
+// every JSON parser.
+func asciiJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return []byte(`{"jsonrpc":"2.0","result":null,"error":{"code":-32603,"message":"serialization failed"}}`)
+	}
+	var out strings.Builder
+	out.Grow(len(b))
+	for _, r := range string(b) {
+		if r < 128 {
+			out.WriteRune(r)
+			continue
+		}
+		if r > 0xFFFF {
+			hi, lo := utf16.EncodeRune(r)
+			fmt.Fprintf(&out, "\\u%04X\\u%04X", hi, lo)
+		} else {
+			fmt.Fprintf(&out, "\\u%04X", r)
+		}
+	}
+	return []byte(out.String())
+}
+
 func main() {
 	logf("ready (pid %d) - stdio JSON-RPC; no model calls at init", os.Getpid())
 	clearCaches()
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 1024*1024)
-	enc := json.NewEncoder(os.Stdout)
 	var encMu sync.Mutex
 	var outstanding sync.WaitGroup
 	cancels := struct {
@@ -389,7 +425,7 @@ func main() {
 	write := func(resp rpcResponse) {
 		encMu.Lock()
 		defer encMu.Unlock()
-		if err := enc.Encode(resp); err != nil {
+		if _, err := os.Stdout.Write(append(asciiJSON(resp), '\n')); err != nil {
 			fmt.Fprintf(os.Stderr, "write response: %v\n", err)
 		}
 	}

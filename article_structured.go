@@ -141,7 +141,7 @@ func pageMetadataBlock(doc *html.Node, finalURL, md string) string {
 }
 
 func htmlToMarkdown(raw, base string) string {
-	doc, err := htmlquery.Parse(strings.NewReader("<div>" + raw + "</div>"))
+	doc, err := parseHTML("<div>" + raw + "</div>")
 	if err != nil {
 		return ""
 	}

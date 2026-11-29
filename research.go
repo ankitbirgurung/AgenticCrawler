@@ -69,7 +69,7 @@ type digestRow struct {
 }
 
 func extractiveDigest(raw string, base string) string {
-	doc, err := htmlquery.Parse(strings.NewReader("<div>" + raw + "</div>"))
+	doc, err := parseHTML("<div>" + raw + "</div>")
 	if err != nil {
 		return ""
 	}
@@ -127,7 +127,7 @@ func researchTopic(topic string, count, budget int) string {
 				rows[i].err = ferr
 				return
 			}
-			doc, perr := htmlquery.Parse(strings.NewReader(page))
+			doc, perr := parseHTML(page)
 			if perr != nil {
 				rows[i].err = perr
 				return

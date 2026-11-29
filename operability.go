@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/antchfx/htmlquery"
 )
 
 type modelProfile struct {
@@ -163,7 +161,7 @@ func verifyClaim(rawURL, phrase string) string {
 	if err != nil {
 		return fmt.Sprintf("verify_claim failed: %v%s", err, renderWarningsLine(warnings))
 	}
-	doc, perr := htmlquery.Parse(strings.NewReader(page))
+	doc, perr := parseHTML(page)
 	if perr != nil {
 		return "verify_claim failed: HTML parse error: " + perr.Error()
 	}

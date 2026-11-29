@@ -9,9 +9,9 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/antchfx/htmlquery"
 	"golang.org/x/net/html"
 )
 
@@ -79,7 +79,9 @@ type sitemapEntry struct {
 	Loc     string `xml:"loc"`
 	LastMod string `xml:"lastmod"`
 	News    struct {
-		Title string `xml:"title"`
+		Title           string `xml:"title"`
+		Language        string `xml:"language"`
+		PublicationDate string `xml:"publication_date"`
 	} `xml:"news"`
 }
 
@@ -192,6 +194,26 @@ func repairSitemapLoc(raw string) string {
 	return raw
 }
 
+// sitemapLanguage is the language we prefer when a sitemap declares one.
+func sitemapLanguage() string {
+	lang := strings.ToLower(DefaultBrowserProfile().Language)
+	return strings.Split(lang, "-")[0]
+}
+
+// sitemapEntryTime uses the publisher's own declared publication date when it
+// exists, otherwise lastmod. No URL-shape rules or site vocabularies.
+func sitemapEntryTime(e sitemapEntry) time.Time {
+	if t, ok := parseFeedTime(e.News.PublicationDate); ok {
+		return t
+	}
+	return sitemapTime(e.LastMod)
+}
+
+func sitemapLanguageOK(raw string) bool {
+	declared := strings.ToLower(strings.TrimSpace(raw))
+	return declared == "" || strings.HasPrefix(declared, sitemapLanguage())
+}
+
 func sitemapTime(raw string) time.Time {
 	t, _ := parseFeedTime(strings.TrimSpace(raw))
 	return t
@@ -234,7 +256,7 @@ func newestSitemapEntries(entries []sitemapEntry) {
 		return
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
-		ti, tj := sitemapTime(entries[i].LastMod), sitemapTime(entries[j].LastMod)
+		ti, tj := sitemapEntryTime(entries[i]), sitemapEntryTime(entries[j])
 		if ti.IsZero() != tj.IsZero() {
 			return !ti.IsZero()
 		}
@@ -245,10 +267,96 @@ func newestSitemapEntries(entries []sitemapEntry) {
 	})
 }
 
+// sampleSitemapScore estimates how current a sitemap is from a small sample of
+// its entries (and up to three child sitemaps). It uses only declared lastmod
+// values and URL structure - no site names or hardcoded paths.
+func sampleSitemapScore(ctx context.Context, rawURL string) float64 {
+	body, status, err := httpGetPublic(ctx, rawURL, nil, 2*1024*1024)
+	if err != nil || status != 200 {
+		return -1
+	}
+	sm := parseSitemapLimited(body, 20)
+	newestSitemaps(sm.Sitemaps)
+	newestSitemapEntries(sm.URLs)
+	for i, ref := range sm.Sitemaps {
+		if i >= 3 {
+			break
+		}
+		cb, cs, ce := httpGetPublic(ctx, strings.TrimSpace(ref.Loc), nil, 2*1024*1024)
+		if ce != nil || cs != 200 {
+			continue
+		}
+		child := parseSitemapLimited(cb, 20)
+		sm.URLs = append(sm.URLs, child.URLs...)
+	}
+	usable, titled, newest := 0, 0, time.Time{}
+	for _, e := range sm.URLs {
+		if sitemapLanguageOK(e.News.Language) && len(titleFromURL(e.Loc)) >= 4 {
+			usable++
+			if strings.TrimSpace(e.News.Title) != "" {
+				titled++
+			}
+		}
+		if t := sitemapEntryTime(e); t.After(newest) {
+			newest = t
+		}
+	}
+	score := float64(usable) + float64(titled)
+	if !newest.IsZero() {
+		days := time.Since(newest).Hours() / 24
+		score += 200 - days
+		if days > 30 {
+			score -= 100
+		}
+	}
+	return score
+}
+
+// pickBestSitemap probes candidates in parallel and returns the freshest one.
+func pickBestSitemap(ctx context.Context, candidates []string) string {
+	if len(candidates) <= 1 {
+		if len(candidates) == 1 {
+			return candidates[0]
+		}
+		return ""
+	}
+	if len(candidates) > 40 {
+		candidates = candidates[:40]
+	}
+	type scored struct {
+		url   string
+		score float64
+	}
+	results := make([]scored, len(candidates))
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for i, u := range candidates {
+		wg.Add(1)
+		go func(i int, u string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = scored{url: u, score: sampleSitemapScore(ctx, u)}
+		}(i, u)
+	}
+	wg.Wait()
+	best, bestScore := "", -1.0
+	for _, r := range results {
+		if r.score > bestScore {
+			best, bestScore = r.url, r.score
+		}
+	}
+	return best
+}
+
 func rowsFromSitemap(ctx context.Context, pageURL string, fields []string) ([]extractRow, []string) {
 	var rows []extractRow
 	var warnings []string
-	for _, smURL := range sitemapCandidates(ctx, pageURL) {
+	best := pickBestSitemap(ctx, sitemapCandidates(ctx, pageURL))
+	if best == "" {
+		return nil, warnings
+	}
+	for _, smURL := range []string{best} {
 		body, status, err := politeGet(ctx, smURL, nil, 8*1024*1024)
 		if err != nil || status != 200 {
 			continue
@@ -272,6 +380,9 @@ func rowsFromSitemap(ctx context.Context, pageURL string, fields []string) ([]ex
 			if len(rows) >= 500 {
 				break
 			}
+			if !sitemapLanguageOK(e.News.Language) {
+				continue
+			}
 			loc := repairSitemapLoc(strings.TrimSpace(e.Loc))
 			if loc == "" {
 				continue
@@ -291,7 +402,9 @@ func rowsFromSitemap(ctx context.Context, pageURL string, fields []string) ([]ex
 				case "url":
 					vals[f] = loc
 				case "date":
-					vals[f] = strings.TrimSpace(e.LastMod)
+					if t := sitemapEntryTime(e); !t.IsZero() {
+						vals[f] = t.Format(time.RFC3339)
+					}
 				}
 			}
 			rows = append(rows, extractRow{Values: vals, Evidence: extractEvidence{
@@ -371,5 +484,5 @@ func rowsFromCMSJSON(ctx context.Context, doc *html.Node, pageURL string, fields
 
 // parseHTMLDocument is shared by the ladder and tests.
 func parseHTMLDocument(s string) (*html.Node, error) {
-	return htmlquery.Parse(strings.NewReader(s))
+	return parseHTML(s)
 }

@@ -12,7 +12,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/antchfx/htmlquery"
 	"golang.org/x/net/html"
 )
 
@@ -266,7 +265,7 @@ func runExtraction(rawURL string, fields []string, args map[string]any) (extract
 		return extractionResult{}, fmt.Errorf("could not fetch %s: %w%s", u, err, renderWarningsLine(warnings))
 	}
 	base := parsed.Scheme + "://" + parsed.Host
-	doc, err := htmlquery.Parse(strings.NewReader(page))
+	doc, err := parseHTML(page)
 	if err != nil {
 		return extractionResult{}, fmt.Errorf("HTML parse failed: %w", err)
 	}
@@ -329,7 +328,7 @@ func runExtraction(rawURL string, fields []string, args map[string]any) (extract
 	jsPage, _, jsWarnings, err := fetchRenderedPage(u, jsArgs)
 	warnings = append(warnings, jsWarnings...)
 	if err == nil && jsPage != page {
-		jsDoc, perr := htmlquery.Parse(strings.NewReader(jsPage))
+		jsDoc, perr := parseHTML(jsPage)
 		if perr == nil {
 			for _, c := range []extractionResult{
 				resultFromRows(u, fields, "json_ld+js", 0.9, rowsFromJSONLD(jsDoc, fields), nil),

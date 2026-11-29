@@ -84,7 +84,7 @@ func articleSnippet(page string, max int) string {
 }
 
 func mustStripTags(s string) string {
-	doc, err := htmlquery.Parse(strings.NewReader("<div>" + s + "</div>"))
+	doc, err := parseHTML("<div>" + s + "</div>")
 	if err != nil {
 		return s
 	}
@@ -342,7 +342,7 @@ func scrapeSite(rawURL string, contains string, max int, args map[string]any) (s
 		base = parsed.Scheme + "://" + parsed.Host
 	}
 
-	doc, err := htmlquery.Parse(strings.NewReader(page))
+	doc, err := parseHTML(page)
 	if err != nil {
 		return "", fmt.Errorf("HTML parse failed: %v", err)
 	}
@@ -528,7 +528,7 @@ func visibleText(n *html.Node) string {
 	s := reScript.ReplaceAllString(b.String(), " ")
 	s = reStyle.ReplaceAllString(s, " ")
 	s = reComment.ReplaceAllString(s, " ")
-	d, err := htmlquery.Parse(strings.NewReader(s))
+	d, err := parseHTML(s)
 	if err != nil {
 		return ""
 	}
@@ -771,6 +771,30 @@ func designContentKey(pageURL, snippet string, candidates []string, childEvidenc
 
 // pageToMarkdown fetches a page, asks the loaded model for a content container
 // (and exclusions), and renders just that content as Markdown. No cache.
+// deterministicArticleMD is the model-free content rung: the highest-scoring
+// prose container. It is used when the model is weak or its design fails local
+// validation. No selectors are stored or retried.
+func deterministicArticleMD(doc *html.Node, base, finalURL string) (string, bool) {
+	node, st := bestContentNode(doc)
+	if node == nil || st.chars < 400 {
+		return "", false
+	}
+	md := normalizeMarkdown(renderMarkdown(node, map[*html.Node]bool{}, base))
+	if len([]rune(strings.TrimSpace(md))) < 120 {
+		return "", false
+	}
+	meta := pageMetadataBlock(doc, finalURL, md)
+	return fmt.Sprintf("method: dom_content\nconfidence: 0.60\n%s\n%s", meta, md), true
+}
+
+func pageFallback(doc *html.Node, base, finalURL string, warnings []string, cause error) (string, error) {
+	if md, ok := deterministicArticleMD(doc, base, finalURL); ok {
+		warnings = append(warnings, "model design failed: "+cause.Error())
+		return md + renderWarningsLine(warnings), nil
+	}
+	return "", fmt.Errorf("%w%s", cause, renderWarningsLine(warnings))
+}
+
 func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
@@ -787,7 +811,7 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 	if parsed, e := url.Parse(finalURL); e == nil {
 		base = parsed.Scheme + "://" + parsed.Host
 	}
-	doc, err := htmlquery.Parse(strings.NewReader(page))
+	doc, err := parseHTML(page)
 	if err != nil {
 		return "", fmt.Errorf("HTML parse failed: %w", err)
 	}
@@ -802,13 +826,23 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 		return md + renderWarningsLine(warnings), nil
 	}
 
+	// Adaptive mode: for a model that fails JSON reliably, use the deterministic
+	// DOM content miner instead of asking it for XPaths at all.
+	if modelIsWeak() {
+		if md, ok := deterministicArticleMD(doc, base, finalURL); ok {
+			p := probeModel()
+			warnings = append(warnings, "model rung skipped: adaptive probe marked model "+p.Model+" unreliable")
+			return md + renderWarningsLine(warnings), nil
+		}
+	}
+
 	// One structured design answer. If it is unusable, report failure rather
 	// than asking the model again or trying other tools.
 	candidates := contentCandidates(doc, 18)
 	childEvidence := contentChildEvidence(doc, candidates, 4, 8)
 	d, derr := designContentKey(finalURL, snippet, candidates, childEvidence)
 	if derr != nil {
-		return "", derr
+		return pageFallback(doc, base, finalURL, warnings, derr)
 	}
 	var allNodes []*html.Node
 	var includeExprs []string
@@ -822,7 +856,7 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 		}
 		ns, qerr := safeQueryAll(doc, xp)
 		if qerr != nil {
-			return "", fmt.Errorf("include XPath %q is invalid: %w", xp, qerr)
+			return pageFallback(doc, base, finalURL, warnings, fmt.Errorf("include XPath %q is invalid: %w", xp, qerr))
 		}
 		if len(ns) == 0 {
 			continue
@@ -831,7 +865,7 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 		includeExprs = append(includeExprs, xp)
 	}
 	if len(allNodes) == 0 {
-		return "", fmt.Errorf("model include XPaths matched no elements; the page layout is not supported")
+		return pageFallback(doc, base, finalURL, warnings, fmt.Errorf("model include XPaths matched no elements"))
 	}
 	// Render the most substantial included container. Extra includes from the
 	// model are not blindly unioned: a wide layout wrapper or category widget
@@ -896,13 +930,13 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 		}
 	}
 	if totalLen > 0 && skippedText*5 > totalLen {
-		return "", fmt.Errorf("exclude patterns %v would remove %d of %d text chars from the included containers; treating this as a failed design instead of returning clipped content",
-			excludeExprs, skippedText, totalLen)
+		return pageFallback(doc, base, finalURL, warnings, fmt.Errorf("exclude patterns %v would remove %d of %d text chars; refusing clipped content",
+			excludeExprs, skippedText, totalLen))
 	}
 	md := normalizeMarkdown(renderMarkdownRoots(roots, skip, base))
 	mdLen := utf8.RuneCountInString(strings.TrimSpace(md))
 	if mdLen < 120 {
-		return "", fmt.Errorf("include XPaths %v produced almost no readable text; the page cannot be converted cleanly", includeExprs)
+		return pageFallback(doc, base, finalURL, warnings, fmt.Errorf("include XPaths %v produced almost no readable text", includeExprs))
 	}
 	logf("page_to_markdown: %d chars from %s (include=%v exclude=%v)", mdLen, finalURL, includeExprs, excludeExprs)
 	meta := pageMetadataBlock(doc, finalURL, md)

@@ -212,12 +212,12 @@ func jsonArticlePage(doc *html.Node, session *BrowserSession, referer string) (s
 			continue
 		}
 		content := strings.TrimSpace(obj.Content.Rendered)
-		cdoc, perr := htmlquery.Parse(strings.NewReader(content))
+		cdoc, perr := parseHTML(content)
 		if perr != nil || cdoc == nil || len([]rune(strings.TrimSpace(visibleNodeText(cdoc)))) < 400 {
 			continue
 		}
 		title := ""
-		if tdoc, terr := htmlquery.Parse(strings.NewReader(obj.Title.Rendered)); terr == nil {
+		if tdoc, terr := parseHTML(obj.Title.Rendered); terr == nil {
 			title = strings.TrimSpace(visibleNodeText(tdoc))
 		}
 		page := "<!DOCTYPE html><html><body><article><h1>" + htmlstd.EscapeString(title) +
@@ -280,7 +280,7 @@ func renderPageDetailed(rawURL string, opts PageRenderOptions) (body string, fin
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return "", finalURL, probe, warnings, fmt.Errorf("%s returned an empty page", rawURL)
 	}
-	doc, err := htmlquery.Parse(strings.NewReader(string(data)))
+	doc, err := parseHTML(string(data))
 	if err != nil {
 		return "", finalURL, probe, warnings, fmt.Errorf("HTML parse failed: %w", err)
 	}

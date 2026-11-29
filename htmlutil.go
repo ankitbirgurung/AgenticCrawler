@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -89,6 +90,33 @@ func clearCaches() {
 		_ = os.Remove(filepath.Join(filepath.Dir(exe), "design_cache.json"))
 	}
 	logf("no site cache is kept; every tool call starts fresh")
+}
+
+// reCharsetDecl detects an explicit charset declaration in the first part of
+// a document. x/net/html defaults to Windows-1252 without one, which turns
+// UTF-8 text into mojibake (â€™ for ’).
+var reCharsetDecl = regexp.MustCompile(`(?is)<meta[^>]+charset\s*=|\bencoding\s*=`)
+
+// parseHTML parses a document or fragment as UTF-8 unless it declares its own
+// encoding. The injected meta tag is only a parser hint; the original bytes
+// are otherwise untouched.
+func parseHTML(body string) (*html.Node, error) {
+	head := body
+	if len(head) > 4096 {
+		head = head[:4096]
+	}
+	if !reCharsetDecl.MatchString(head) {
+		lower := strings.ToLower(body)
+		if i := strings.Index(lower, "<head"); i >= 0 {
+			if j := strings.IndexByte(body[i:], '>'); j >= 0 {
+				pos := i + j + 1
+				body = body[:pos] + `<meta charset="utf-8">` + body[pos:]
+			}
+		} else {
+			body = `<meta charset="utf-8">` + body
+		}
+	}
+	return htmlquery.Parse(strings.NewReader(body))
 }
 
 // ---------- HTML page -> Markdown ----------
