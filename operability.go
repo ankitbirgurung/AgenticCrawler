@@ -27,9 +27,9 @@ var modelProbe = struct {
 	done    bool
 }{}
 
-// probeModel runs a tiny JSON request against the already-loaded model. It is
+// probeModelReliability runs a tiny JSON request against the already-loaded model. It is
 // lazy: no model call at startup, and the server never loads or selects models.
-func probeModel() modelProfile {
+func probeModelReliability() modelProfile {
 	modelProbe.Lock()
 	if modelProbe.done {
 		p := modelProbe.profile
@@ -62,7 +62,7 @@ func probeModel() modelProfile {
 			var probe struct {
 				OK bool `json:"ok"`
 			}
-			p.JSONOK = json.Unmarshal([]byte(extractJSONObject(content)), &probe) == nil && probe.OK
+			p.JSONOK = json.Unmarshal([]byte(firstJSONObject(content)), &probe) == nil && probe.OK
 			p.Weak = !p.JSONOK || p.Latency > 8*time.Second
 			if p.Weak && p.Note == "" {
 				p.Note = "unreliable JSON or slow response"
@@ -77,11 +77,11 @@ func probeModel() modelProfile {
 	return p
 }
 
-func modelIsWeak() bool {
-	return probeModel().Weak
+func modelIsUnreliable() bool {
+	return probeModelReliability().Weak
 }
 
-func extractJSONObject(s string) string {
+func firstJSONObject(s string) string {
 	start := strings.Index(s, "{")
 	if start < 0 {
 		return ""
@@ -93,11 +93,11 @@ func extractJSONObject(s string) string {
 	return s[start : end+1]
 }
 
-func doctor() string {
+func check_server() string {
 	var sb strings.Builder
-	sb.WriteString("Inkling doctor\n")
+	sb.WriteString("Inkling server diagnostics\n")
 
-	p := probeModel()
+	p := probeModelReliability()
 	loaded, lerr := loadedLLMs()
 	if lerr != nil {
 		sb.WriteString(fmt.Sprintf("LM Studio: unreachable (%v)\n", lerr))
@@ -141,29 +141,29 @@ func doctor() string {
 	for _, s := range statuses {
 		sb.WriteString("  " + s + "\n")
 	}
-	sb.WriteString("next: search_news(query=\"...\") or feed_trends()")
+	sb.WriteString("next: find_headlines(query=\"...\") or scan_feeds()")
 	return sb.String()
 }
 
-func verifyClaim(rawURL, phrase string) string {
+func checkClaimOnPage(rawURL, phrase string) string {
 	phrase = strings.TrimSpace(phrase)
 	if phrase == "" {
-		return "verify_claim failed: missing phrase"
+		return "check_claim failed: missing phrase"
 	}
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
-		return "verify_claim failed: missing url"
+		return "check_claim failed: missing url"
 	}
 	if !strings.HasPrefix(u, "http") {
 		u = "https://" + u
 	}
 	page, finalURL, warnings, err := fetchRenderedPage(u, map[string]any{"render_js": "false"})
 	if err != nil {
-		return fmt.Sprintf("verify_claim failed: %v%s", err, renderWarningsLine(warnings))
+		return fmt.Sprintf("check_claim failed: %v%s", err, renderWarningsLine(warnings))
 	}
 	doc, perr := parseHTML(page)
 	if perr != nil {
-		return "verify_claim failed: HTML parse error: " + perr.Error()
+		return "check_claim failed: HTML parse error: " + perr.Error()
 	}
 	normalize := func(s string) string {
 		return strings.ToLower(reSpace.ReplaceAllString(stripInvisible(s), " "))
@@ -198,6 +198,6 @@ func verifyClaim(rawURL, phrase string) string {
 	if len(warnings) > 0 {
 		sb.WriteString(renderWarningsLine(warnings))
 	}
-	sb.WriteString("next: read_page(url=\"" + rawURL + "\") or research(topic=\"" + phrase + "\")")
+	sb.WriteString("next: read_article(url=\"" + rawURL + "\") or digest_topic(topic=\"" + phrase + "\")")
 	return sb.String()
 }

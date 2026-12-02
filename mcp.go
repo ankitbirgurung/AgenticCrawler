@@ -60,84 +60,65 @@ func textResult(text string, isError bool) toolResult {
 
 var tools = []toolDef{
 	{
-		Name:        "search_news",
-		Description: "Search Google News and/or Bing News RSS for a keyword. No AI needed, so it is instant. Returns newest-first headlines with outlet, relative publish time, real URLs and short S-ids. Supports since (e.g. 24h) and lang/region. Use this whenever the user asks to search news.",
+		Name:        "find_headlines",
+		Description: "[FIND] Search Google/Bing News RSS by keyword. One call for headlines across outlets; returns S-ids, outlet names, relative publish time, direct URLs and opaque-URL flags. Use when you have a TOPIC and want headlines. Do not use for a URL you already have. Next: brief_topic(topic=...) for clusters or digest_topic(topic=...) for a cited read.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search keywords, e.g. Nepal"},"engines":{"type":"string","description":"Optional. google, bing, or 'google,bing' (default both)."},"since":{"type":"string","description":"Optional. 24h, 7d, or an RFC3339 timestamp."},"lang":{"type":"string","description":"Optional. Language tag, default en-US."},"region":{"type":"string","description":"Optional. Region code, default US."},"max_results":{"type":"integer","description":"Optional. Maximum headlines."},"budget_tokens":{"type":"integer","description":"Optional. Approximate output token cap."}},"required":["query"]}`),
 	},
 	{
-		Name:        "briefing",
-		Description: "One call that searches both news engines, dedupes and clusters stories across outlets, and returns the top story clusters with source counts and first-seen times. No AI needed.",
+		Name:        "brief_topic",
+		Description: "[SYNTHESIZE] Topic to clustered story overview (dedupe + group by outlets). It does NOT fetch article pages. Use when you want the landscape fast and cheap. If you need quotes or citations use digest_topic(topic=...) instead. Next: show_detail(id=C1).",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"topic":{"type":"string","description":"Topic or keywords"},"max_results":{"type":"integer","description":"Optional. Maximum clusters."},"budget_tokens":{"type":"integer","description":"Optional. Approximate output token cap."}},"required":["topic"]}`),
 	},
 	{
-		Name:        "research",
-		Description: "Search a topic, read the top articles in parallel, and return an extractive digest with numbered citations. No model summarisation is used.",
+		Name:        "digest_topic",
+		Description: "[SYNTHESIZE] Topic to cited digest: search, read the top articles in parallel, return extractive text with [1] citations. Use when you need evidence from article bodies. Costs more than brief_topic; do not call both unless the user wants depth. Next: show_detail(id=A1) or read_article(url=...).",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"topic":{"type":"string","description":"Topic or keywords"},"max_articles":{"type":"integer","description":"Optional. Articles to read (default 3, max 12)."},"budget_tokens":{"type":"integer","description":"Optional. Approximate output token cap."}},"required":["topic"]}`),
 	},
 	{
-		Name:        "whats_new",
-		Description: "Show headlines first seen since a time and stories that are rising (seen 3+ times), from the local history store.",
+		Name:        "history_since",
+		Description: "[HISTORY] Read the local history store; returns items first seen since a time and items rising (seen 3+ times). No network. Use to answer what changed since last time. Next: brief_topic(topic=...) or digest_topic(topic=...).",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"since":{"type":"string","description":"Optional. 24h (default), 7d, or RFC3339."},"max_results":{"type":"integer","description":"Optional. Maximum items per section."}}}`),
 	},
 	{
-		Name:        "expand",
-		Description: "Expand a short ID (S/C/A/N/R) from a previous tool result into its full stored detail. Process-local, so use it in the same session.",
+		Name:        "show_detail",
+		Description: "[LOOKUP] Expand a short ID from a previous result (S/C/A/N/R) into stored detail. Session-local. Use when a result says next: show_detail(id=C1) and you want the full text.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"Short ID from a previous result, e.g. C1 or A2."}},"required":["id"]}`),
 	},
 	{
-		Name:        "feed_trends",
-		Description: "Fetch several public RSS/Atom feeds in parallel and return their latest headlines grouped by source, plus common-term counts across all titles. Use when the user asks for trends or latest news across multiple sites without one keyword (TechCrunch, BBC, Reuters, The Verge, Wired, Hacker News, NYT, etc.).",
+		Name:        "scan_feeds",
+		Description: "[FEEDS] Scan the configured RSS/Atom feeds in parallel; returns each feed headlines plus AI-free story clusters (N outlets, first seen HH:MM). Use for a broad cross-site sweep with NO keyword. Do not use for one specific site homepage. Next: brief_topic(topic=...) or history_since(since=24h).",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"feeds":{"type":"array","items":{"type":"string"},"description":"Optional. Feed names or URLs; omit to use the default catalog of 10 feeds."},"per_feed":{"type":"integer","description":"Optional. Maximum headlines per feed (default 8)."},"top_terms":{"type":"integer","description":"Optional. Number of common terms to count (default 15)."}}}`),
 	},
 	{
-		Name:        "doctor",
-		Description: "Diagnose this server: LM Studio reachability, loaded model, model JSON reliability, feed health, robots/rate-limit policy and config paths. No page scraping.",
+		Name:        "check_server",
+		Description: "[META] Diagnose the server: LM Studio reachability, loaded model, model JSON reliability, feed health, robots/rate-limit policy and config paths. No scraping. Use when a tool behaves unexpectedly.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
 	},
 	{
-		Name:        "verify_claim",
-		Description: "Fetch a URL and verify whether a phrase appears in its visible or structured text. Returns verified true/false with an evidence snippet.",
+		Name:        "check_claim",
+		Description: "[CHECK] URL plus an exact phrase to verified true/false with an evidence snippet. Use to confirm a specific statement on a known page. Next: read_article(url=...).",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Page URL"},"phrase":{"type":"string","description":"Exact phrase to verify"}},"required":["url","phrase"]}`),
 	},
 	{
-		Name:        "extract",
-		Description: "Extract repeated items from ANY page (articles, products, jobs, tables, listings) as JSON rows with evidence. It tries feeds/sitemaps/CMS JSON, embedded JSON-LD/OpenGraph/Next data, deterministic DOM structure, then a validated model recipe, and Goja JS only as a last resort. Returns method, confidence and warnings. Use this whenever the page type is not known in advance.",
+		Name:        "extract_fields",
+		Description: "[EXTRACT] Known URL to structured JSON rows with the fields you name (e.g. title, price, url). Uses a cheap-first ladder (feeds, sitemaps, JSON-LD, DOM structure, validated model recipe, JS last). Use for products, jobs, listings, tables and unknown page types. Next: show_detail(id=R1) or read_article(url=...).",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain"},"fields":{"type":"string","description":"Comma-separated fields, e.g. 'title, url, price, date'. Default: title,url."},"contains":{"type":"string","description":"Optional keyword filter applied to titles and URLs."},"max_results":{"type":"integer","description":"Optional. Maximum rows to return."},"budget_tokens":{"type":"integer","description":"Optional. Approximate output token cap."}},"required":["url"]}`),
 	},
 	{
-		Name:        "list_site_news",
-		Description: "Visit a news website (URL or bare domain) and list its article titles with URLs. Thin wrapper over extract(title,url) using the same cheap-first ladder: it usually needs no model call. Use this when the user asks to visit a site and list news.",
+		Name:        "list_headlines",
+		Description: "[EXTRACT] Site homepage or section URL to a headline list with URLs. This is extract_fields with fields=title,url plus a compact text layout. Use when you know the SITE but not an article. If you already have a full article URL use read_article(url=...) instead. Next: show_detail(id=S1) or read_article(url=...).",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain, e.g. thehimalayantimes.com"},"contains":{"type":"string","description":"Optional keyword; keep only titles/URLs containing it (case-insensitive). Omit for all headlines."},"max_results":{"type":"integer","description":"Optional. Maximum headlines to return. Omit for all."},"render_js":{"type":"string","enum":["auto","true","false"],"description":"Optional. auto (default) probes the static DOM first and only uses Goja if needed; true forces JS; false stays static."},"wait_for":{"type":"string","description":"Optional selector/XPath/text to wait for after JS runs."},"settle_ms":{"type":"integer","description":"Optional. Quiet period after the last timer/network task (default 400)."}},"required":["url"]}`),
 	},
 	{
-		Name:        "read_page",
-		Description: "Open a URL or article and return ONLY its own main content as clean Markdown: headline, date, body text, images, lists and quotes in posting order. Navigation, related stories, comments, ads and sidebars are removed. The loaded model designs include/exclude XPaths on the fly. Use this when the user asks to open/read a page or article.",
+		Name:        "read_article",
+		Description: "[READ] Article URL to clean Markdown with title/author/date/canonical/word count and method/confidence. Navigation, ads and related stories are removed. Use only on direct publisher URLs; NEVER on an opaque engine redirect from find_headlines. Next: check_claim(url=..., phrase=...).",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain of the page/article to read"},"max_chars":{"type":"integer","description":"Optional. Cap output characters."},"offset":{"type":"integer","description":"Optional. Skip this many characters (pagination)."},"budget_tokens":{"type":"integer","description":"Optional. Approximate output token cap."},"render_js":{"type":"string","enum":["auto","true","false"],"description":"Optional. auto (default) probes first; true forces Goja JS; false stays static."},"wait_for":{"type":"string","description":"Optional selector/XPath/text to wait for after JS runs."},"settle_ms":{"type":"integer","description":"Optional. Quiet period after the last timer/network task (default 400)."}},"required":["url"]}`),
 	},
 }
 
-// toolAliases keeps older prompts working while the advertised names stay short
-// and action-oriented. Aliases are not listed, so they cost no context.
-var toolAliases = map[string]string{
-	"search_bing_news":   "search_news",
-	"search_google_news": "search_news",
-	"bing_news_search":   "search_news",
-	"search_bing":        "search_news",
-	"bing_search":        "search_news",
-	"google_rss_search":  "search_news",
-	"search_rss":         "search_news",
-	"trending_topics":    "feed_trends",
-	"analyze_feeds":      "feed_trends",
-	"rss_trends":         "feed_trends",
-	"multi_feed_news":    "feed_trends",
-	"scrape_site":        "list_site_news",
-	"list_news":          "list_site_news",
-	"extract_items":      "extract",
-	"extract_fields":     "extract",
-	"scrape":             "extract",
-	"page_to_markdown":   "read_page",
-	"read_article":       "read_page",
-}
+// No legacy tool names are accepted. The advertised names are the only names;
+// each one states its action and scope so the model cannot confuse them.
+var toolAliases = map[string]string{}
 
 func canonicalToolName(name string) string {
 	if canonical, ok := toolAliases[strings.ToLower(strings.TrimSpace(name))]; ok {
@@ -201,7 +182,7 @@ func handleToolsCall(params json.RawMessage, ctx context.Context) toolResult {
 		logf("tool alias: %s -> %s", req.Name, name)
 	}
 	switch name {
-	case "search_news":
+	case "find_headlines":
 		q, _ := args["query"].(string)
 		if strings.TrimSpace(q) == "" {
 			if _, present := args["query"]; present {
@@ -211,53 +192,53 @@ func handleToolsCall(params json.RawMessage, ctx context.Context) toolResult {
 		}
 		since, serr := parseSince(stringArg(args, "since"))
 		if serr != nil {
-			return textResult("search_news failed: "+serr.Error(), true)
+			return textResult("find_headlines failed: "+serr.Error(), true)
 		}
-		out, err := searchNews(q, normalizeEngines(args["engines"]), since,
+		out, err := formatHeadlineSearch(q, normalizeEngines(args["engines"]), since,
 			stringArg(args, "lang"), stringArg(args, "region"), argInt(args, "max_results", 100))
 		if err != nil {
-			return textResult("search_news failed: "+err.Error(), true)
+			return textResult("find_headlines failed: "+err.Error(), true)
 		}
-		return textResult(wrapWebResult(clipForBudget(out, argInt(args, "budget_tokens", 0))), false)
-	case "feed_trends":
-		out := feedTrends(resolveFeeds(args), argInt(args, "per_feed", 8), argInt(args, "top_terms", 15))
-		return textResult(wrapWebResult(clipForBudget(out, argInt(args, "budget_tokens", 0))), false)
-	case "whats_new":
-		out := whatsNew(stringArg(args, "since"), argInt(args, "max_results", 0))
+		return textResult(frameUntrustedWebText(truncateToTokenBudget(out, argInt(args, "budget_tokens", 0))), false)
+	case "scan_feeds":
+		out := formatFeedTrends(resolveFeeds(args), argInt(args, "per_feed", 8), argInt(args, "top_terms", 15))
+		return textResult(frameUntrustedWebText(truncateToTokenBudget(out, argInt(args, "budget_tokens", 0))), false)
+	case "history_since":
+		out := formatHistoryChanges(stringArg(args, "since"), argInt(args, "max_results", 0))
 		return textResult(out, false)
-	case "briefing":
+	case "brief_topic":
 		topic := stringArg(args, "topic")
 		if topic == "" {
 			return textResult("missing required argument: topic", true)
 		}
-		out := briefing(topic, argInt(args, "max_results", 8), argInt(args, "budget_tokens", 0))
-		return textResult(wrapWebResult(out), false)
-	case "research":
+		out := buildTopicBrief(topic, argInt(args, "max_results", 8), argInt(args, "budget_tokens", 0))
+		return textResult(frameUntrustedWebText(out), false)
+	case "digest_topic":
 		topic := stringArg(args, "topic")
 		if topic == "" {
 			return textResult("missing required argument: topic", true)
 		}
-		out := researchTopic(topic, argInt(args, "max_articles", 3), argInt(args, "budget_tokens", 0))
-		return textResult(wrapWebResult(out), false)
-	case "expand":
+		out := buildResearchDigest(topic, argInt(args, "max_articles", 3), argInt(args, "budget_tokens", 0))
+		return textResult(frameUntrustedWebText(out), false)
+	case "show_detail":
 		id := stringArg(args, "id")
 		if id == "" {
 			return textResult("missing required argument: id", true)
 		}
-		if detail, ok := getDetail(id); ok {
-			return textResult(detail+"\nnext: expand(id=\"...\") or read_page(url=\"...\")", false)
+		if detail, ok := loadDetail(id); ok {
+			return textResult(detail+"\nnext: show_detail(id=\"...\") or read_article(url=\"...\")", false)
 		}
 		return textResult("no stored detail for id "+id+" (short IDs are session-local)", true)
-	case "doctor":
-		return textResult(doctor(), false)
-	case "verify_claim":
+	case "check_server":
+		return textResult(check_server(), false)
+	case "check_claim":
 		raw := stringArg(args, "url")
 		phrase := stringArg(args, "phrase")
 		if raw == "" || phrase == "" {
-			return textResult("verify_claim requires url and phrase", true)
+			return textResult("check_claim requires url and phrase", true)
 		}
-		return textResult(wrapWebResult(verifyClaim(raw, phrase)), false)
-	case "extract":
+		return textResult(frameUntrustedWebText(checkClaimOnPage(raw, phrase)), false)
+	case "extract_fields":
 		raw, _ := args["url"].(string)
 		if strings.TrimSpace(raw) == "" {
 			raw, _ = args["site"].(string)
@@ -269,15 +250,15 @@ func handleToolsCall(params json.RawMessage, ctx context.Context) toolResult {
 			return textResult("missing required argument: url", true)
 		}
 		fields := normalizeFields(args["fields"])
-		res, err := runExtraction(raw, fields, args)
+		res, err := extractFromURL(raw, fields, args)
 		if err != nil {
 			return textResult("extract failed: "+err.Error(), true)
 		}
-		out := extractResultJSON(res, argInt(args, "max_results", 0))
-		out = clipForBudget(out, argInt(args, "budget_tokens", 0))
-		out = strings.TrimRight(out, "\n") + "\nnext: expand(id=\"R1\") or read_page(url=\"" + raw + "\")"
-		return textResult(wrapWebResult(out), false)
-	case "list_site_news":
+		out := formatExtractionAsJSON(res, argInt(args, "max_results", 0))
+		out = truncateToTokenBudget(out, argInt(args, "budget_tokens", 0))
+		out = strings.TrimRight(out, "\n") + "\nnext: show_detail(id=\"R1\") or read_article(url=\"" + raw + "\")"
+		return textResult(frameUntrustedWebText(out), false)
+	case "list_headlines":
 		raw, _ := args["url"].(string)
 		if strings.TrimSpace(raw) == "" {
 			raw, _ = args["site"].(string)
@@ -294,12 +275,12 @@ func handleToolsCall(params json.RawMessage, ctx context.Context) toolResult {
 			listArgs[k] = v
 		}
 		listArgs["_list_mode"] = true
-		res, err := runExtraction(raw, []string{"title", "url"}, listArgs)
+		res, err := extractFromURL(raw, []string{"title", "url"}, listArgs)
 		if err != nil {
-			return textResult("list_site_news failed: "+err.Error(), true)
+			return textResult("list_headlines failed: "+err.Error(), true)
 		}
-		return textResult(wrapWebResult(formatExtractionAsList(res, contains, argInt(args, "max_results", 0))), false)
-	case "read_page":
+		return textResult(frameUntrustedWebText(formatHeadlinesAsList(res, contains, argInt(args, "max_results", 0))), false)
+	case "read_article":
 		raw, _ := args["url"].(string)
 		if strings.TrimSpace(raw) == "" {
 			raw, _ = args["site"].(string)
@@ -310,16 +291,16 @@ func handleToolsCall(params json.RawMessage, ctx context.Context) toolResult {
 			}
 			return textResult("missing required argument: url", true)
 		}
-		out, err := pageToMarkdown(raw, args)
+		out, err := readPageAsMarkdown(raw, args)
 		if err != nil {
-			msg := "read_page failed: " + err.Error()
+			msg := "read_article failed: " + err.Error()
 			if strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "HTTP 429") {
 				host := ""
 				if parsed, pe := url.Parse(raw); pe == nil {
 					host = parsed.Hostname()
 				}
 				siteHost := strings.TrimPrefix(host, "www.")
-				msg += fmt.Sprintf("\nnext: search_news(query=\"site:%s today\", engines=\"google,bing\") or briefing(topic=\"...\") - this URL is blocked by the site, try another", siteHost)
+				msg += fmt.Sprintf("\nnext: find_headlines(query=\"site:%s today\", engines=\"google,bing\") or brief_topic(topic=\"...\") - this URL is blocked by the site, try another", siteHost)
 			}
 			return textResult(msg, true)
 		}
@@ -331,9 +312,9 @@ func handleToolsCall(params json.RawMessage, ctx context.Context) toolResult {
 		if maxChars := argInt(args, "max_chars", 0); maxChars > 0 && len([]rune(out)) > maxChars {
 			out = string([]rune(out)[:maxChars]) + "\n[truncated - raise max_chars or use offset]"
 		}
-		out = clipForBudget(out, argInt(args, "budget_tokens", 0))
-		out = strings.TrimRight(out, "\n") + "\nnext: expand(id=\"S1\") or research(topic=\"...\")"
-		return textResult(wrapWebResult(out), false)
+		out = truncateToTokenBudget(out, argInt(args, "budget_tokens", 0))
+		out = strings.TrimRight(out, "\n") + "\nnext: show_detail(id=\"S1\") or digest_topic(topic=\"...\")"
+		return textResult(frameUntrustedWebText(out), false)
 	default:
 		return textResult("unknown tool: "+req.Name, true)
 	}

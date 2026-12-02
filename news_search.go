@@ -24,7 +24,11 @@ func parseFeedTime(s string) (time.Time, bool) {
 	}
 	for _, layout := range feedTimeLayouts {
 		if t, err := time.Parse(layout, s); err == nil {
-			return t, true
+			// Some CMS exports emit placeholder years like -0001. Those are
+			// not publication dates and must never drive recency ordering.
+			if t.Year() >= 1990 && t.Year() <= time.Now().Year()+2 {
+				return t, true
+			}
 		}
 	}
 	return time.Time{}, false
@@ -64,9 +68,9 @@ func splitGoogleTitle(title string) (string, string) {
 
 var reFeedHref = regexp.MustCompile(`(?is)href=["']([^"']+)["']`)
 
-// googleRealLink unwraps the Google News redirect using the real URL that the
+// unwrapGoogleRedirect unwraps the Google News redirect using the real URL that the
 // feed itself publishes in the item description. No site-specific dictionary.
-func googleRealLink(link, description string) string {
+func unwrapGoogleRedirect(link, description string) string {
 	if !strings.Contains(strings.ToLower(link), "news.google.com") {
 		return link
 	}
@@ -116,7 +120,7 @@ type newsHit struct {
 	Opaque  bool // engine gave a redirect URL that cannot be read directly
 }
 
-func fetchRSSItems(endpoint, source string, attempts int) ([]rssItem, error) {
+func fetchRSSFeed(endpoint, source string, attempts int) ([]rssItem, error) {
 	ctx := context.Background()
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -201,9 +205,9 @@ func newsEndpoints(query string, engines []string, lang, region string) []struct
 	return out
 }
 
-// searchNewsHits is the structured core shared by search_news, briefing and
-// research. Old tool names remain as aliases over searchNews.
-func searchNewsHits(query string, engines []string, since time.Time, lang, region string, max int) ([]newsHit, []string, error) {
+// collectNewsHits is the structured core shared by search_news, briefing and
+// research. Old tool names remain as aliases over formatHeadlineSearch.
+func collectNewsHits(query string, engines []string, since time.Time, lang, region string, max int) ([]newsHit, []string, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil, fmt.Errorf("empty query")
@@ -221,7 +225,7 @@ func searchNewsHits(query string, engines []string, since time.Time, lang, regio
 		wg.Add(1)
 		go func(i int, engine, endpoint string) {
 			defer wg.Done()
-			items, err := fetchRSSItems(endpoint, engine, 2)
+			items, err := fetchRSSFeed(endpoint, engine, 2)
 			results[i] = result{source: engine, items: items, err: err}
 		}(i, ep.engine, ep.endpoint)
 	}
@@ -239,9 +243,9 @@ func searchNewsHits(query string, engines []string, since time.Time, lang, regio
 			link := rssItemLink(it)
 			opaque := false
 			if r.source == "bing" {
-				link = bingRealLink(link)
+				link = unwrapBingRedirect(link)
 			} else if r.source == "google" {
-				unwrapped := googleRealLink(link, it.Description)
+				unwrapped := unwrapGoogleRedirect(link, it.Description)
 				opaque = unwrapped == link // redirect still unresolved
 				link = unwrapped
 			}
@@ -284,8 +288,12 @@ func searchNewsHits(query string, engines []string, since time.Time, lang, regio
 			return nil, warnings, fmt.Errorf("no results: %s", strings.Join(warnings, " | "))
 		}
 	}
-	// Newest first; undated items fall to the end but keep their input order.
+	// Readable (direct) URLs first, then newest. Opaque redirects are kept but
+	// cannot be used by read_page, so they should not lead the result list.
 	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].Opaque != hits[j].Opaque {
+			return !hits[i].Opaque
+		}
 		if hits[i].Time.Equal(hits[j].Time) {
 			return hits[i].Title < hits[j].Title
 		}
@@ -297,9 +305,9 @@ func searchNewsHits(query string, engines []string, since time.Time, lang, regio
 	return hits, warnings, nil
 }
 
-// searchNews formats the structured hits and records them in local history.
-func searchNews(query string, engines []string, since time.Time, lang, region string, max int) (string, error) {
-	hits, warnings, err := searchNewsHits(query, engines, since, lang, region, max)
+// formatHeadlineSearch formats the structured hits and records them in local history.
+func formatHeadlineSearch(query string, engines []string, since time.Time, lang, region string, max int) (string, error) {
+	hits, warnings, err := collectNewsHits(query, engines, since, lang, region, max)
 	if err != nil {
 		return "", err
 	}
@@ -319,14 +327,14 @@ func searchNews(query string, engines []string, since time.Time, lang, region st
 		}
 		sb.WriteString("\n    " + h.URL)
 		if h.Opaque {
-			sb.WriteString(" [opaque engine redirect - cannot be read directly; use search_news(engines=\"bing\") or list_site_news(url=<outlet>) for a direct URL]")
+			sb.WriteString(" [opaque engine redirect - cannot be read directly; use find_headlines(engines=\"bing\") or list_site_news(url=<outlet>) for a direct URL]")
 		}
 		sb.WriteString("\n")
 	}
 	if len(warnings) > 0 {
 		sb.WriteString(renderWarningsLine(warnings))
 	}
-	sb.WriteString("\nnext: research(topic=\"" + query + "\") or briefing(topic=\"" + query + "\") (use a non-opaque URL for read_page)")
+	sb.WriteString("\nnext: digest_topic(topic=\"" + query + "\") or brief_topic(topic=\"" + query + "\") (use a non-opaque URL with read_article)")
 	recordSearchHistory(hits, query)
 	return sb.String(), nil
 }

@@ -10,10 +10,10 @@ import (
 	"github.com/antchfx/htmlquery"
 )
 
-func briefing(topic string, max, budget int) string {
-	hits, warnings, err := searchNewsHits(topic, []string{"google", "bing"}, time.Time{}, "", "", max*2)
+func buildTopicBrief(topic string, max, budget int) string {
+	hits, warnings, err := collectNewsHits(topic, []string{"google", "bing"}, time.Time{}, "", "", max*2)
 	if err != nil {
-		return "briefing failed: " + err.Error()
+		return "brief_topic failed: " + err.Error()
 	}
 	seen := map[string]bool{}
 	var stories []storyItem
@@ -57,13 +57,13 @@ func briefing(topic string, max, budget int) string {
 		sb.WriteString(fmt.Sprintf("\n%s. %s\n    %d outlets, first seen %s\n    %s%s\n",
 			id, c.Representative, len(outlets), first, clusterURL, flag))
 		detail := c.Representative + "\n" + clusterURL + "\n" + strings.Join(outlets, ", ")
-		rememberDetail(id, detail)
+		storeDetail(id, detail)
 	}
 	if len(warnings) > 0 {
 		sb.WriteString(renderWarningsLine(warnings))
 	}
-	sb.WriteString(fmt.Sprintf("\nnext: expand(id=\"C1\") or research(topic=%q)", topic))
-	return clipForBudget(nextHint(sb.String()), budget)
+	sb.WriteString(fmt.Sprintf("\nnext: show_detail(id=\"C1\") or digest_topic(topic=%q)", topic))
+	return truncateToTokenBudget(nextHint(sb.String()), budget)
 }
 
 type digestRow struct {
@@ -92,10 +92,10 @@ func extractiveDigest(raw string, base string) string {
 	return text
 }
 
-func researchTopic(topic string, count, budget int) string {
-	hits, warnings, err := searchNewsHits(topic, []string{"google", "bing"}, time.Time{}, "", "", count*2)
+func buildResearchDigest(topic string, count, budget int) string {
+	hits, warnings, err := collectNewsHits(topic, []string{"google", "bing"}, time.Time{}, "", "", count*2)
 	if err != nil {
-		return "research failed: " + err.Error()
+		return "digest_topic failed: " + err.Error()
 	}
 	// Google News redirects are often blocked by robots; read publisher URLs
 	// first when the search returned both kinds.
@@ -139,7 +139,7 @@ func researchTopic(topic string, count, budget int) string {
 				return
 			}
 			base := finalURL
-			if md, _, _, _ := structuredArticle(context.Background(), doc, finalURL, base); md != "" {
+			if md, _, _, _ := articleFromEmbeddedData(context.Background(), doc, finalURL, base); md != "" {
 				rows[i].digest = strings.TrimSpace(stripInvisible(md))
 			} else {
 				rows[i].digest = extractiveDigest(page, base)
@@ -165,13 +165,13 @@ func researchTopic(topic string, count, budget int) string {
 			sb.WriteString("    " + r.digest + "\n")
 		}
 		detail := fmt.Sprintf("[%d] %s\n%s\n%s", r.index, r.title, r.url, r.digest)
-		rememberDetail(id, detail)
+		storeDetail(id, detail)
 	}
 	if len(warnings) > 0 {
 		sb.WriteString(renderWarningsLine(warnings))
 	}
-	sb.WriteString(fmt.Sprintf("\nnext: expand(id=\"A1\") or read_page(url=\"%s\")", firstDigestURL(rows)))
-	return clipForBudget(nextHint(sb.String()), budget)
+	sb.WriteString(fmt.Sprintf("\nnext: show_detail(id=\"A1\") or read_article(url=\"%s\")", firstDigestURL(rows)))
+	return truncateToTokenBudget(nextHint(sb.String()), budget)
 }
 
 func firstDigestURL(rows []digestRow) string {

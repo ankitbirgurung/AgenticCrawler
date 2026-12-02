@@ -80,7 +80,7 @@ func evictOnYieldDrop(domain, fields string, yield int) {
 	}
 }
 
-func compileRecipe(pageURL, snippet string, fields []string, hint string) ([]string, error) {
+func askModelForRecipe(pageURL, snippet string, fields []string, hint string) ([]string, error) {
 	model, err := pickLoadedModel()
 	if err != nil {
 		return nil, err
@@ -114,7 +114,7 @@ func compileRecipe(pageURL, snippet string, fields []string, hint string) ([]str
 	return xps, nil
 }
 
-func validateRecipe(doc *html.Node, base string, fields []string, xpaths []string) ([]extractRow, error) {
+func validateRecipeRows(doc *html.Node, base string, fields []string, xpaths []string) ([]extractRow, error) {
 	var nodes []*html.Node
 	for _, raw := range xpaths {
 		xp := strings.TrimSpace(raw)
@@ -167,15 +167,15 @@ func validateRecipe(doc *html.Node, base string, fields []string, xpaths []strin
 	return rows, nil
 }
 
-func rowsFromModel(doc *html.Node, pageURL, snippet string, fields []string, base string, domain string) ([]extractRow, []string, string) {
+func rowsFromModelRecipe(doc *html.Node, pageURL, snippet string, fields []string, base string, domain string) ([]extractRow, []string, string) {
 	var warnings []string
-	if modelIsWeak() {
-		p := probeModel()
+	if modelIsUnreliable() {
+		p := probeModelReliability()
 		return nil, []string{fmt.Sprintf("model rung skipped: adaptive probe marked model %s unreliable (%s)", p.Model, p.Note)}, ""
 	}
 	fieldsKey := strings.Join(fields, ",")
 	if cached, ok := getCachedRecipe(domain, fieldsKey); ok {
-		rows, err := validateRecipe(doc, base, fields, cached.XPaths)
+		rows, err := validateRecipeRows(doc, base, fields, cached.XPaths)
 		if err == nil {
 			evictOnYieldDrop(domain, fieldsKey, len(rows))
 			for i := range rows {
@@ -185,18 +185,18 @@ func rowsFromModel(doc *html.Node, pageURL, snippet string, fields []string, bas
 		}
 		warnings = append(warnings, "cached recipe failed re-validation: "+err.Error())
 	}
-	xps, err := compileRecipe(pageURL, snippet, fields, "")
+	xps, err := askModelForRecipe(pageURL, snippet, fields, "")
 	if err != nil {
 		return nil, append(warnings, "model compiler unavailable: "+err.Error()), ""
 	}
-	rows, verr := validateRecipe(doc, base, fields, xps)
+	rows, verr := validateRecipeRows(doc, base, fields, xps)
 	if verr != nil {
 		warnings = append(warnings, "recipe rejected: "+verr.Error())
-		xps, err = compileRecipe(pageURL, snippet, fields, verr.Error())
+		xps, err = askModelForRecipe(pageURL, snippet, fields, verr.Error())
 		if err != nil {
 			return nil, append(warnings, "model retry unavailable: "+err.Error()), ""
 		}
-		rows, verr = validateRecipe(doc, base, fields, xps)
+		rows, verr = validateRecipeRows(doc, base, fields, xps)
 		if verr != nil {
 			return nil, append(warnings, "recipe rejected after one retry: "+verr.Error()), ""
 		}
@@ -214,7 +214,7 @@ func ctxFromArgs(args map[string]any) context.Context {
 	return context.Background()
 }
 
-func betterCandidate(current, next extractionResult) extractionResult {
+func preferRicherRows(current, next extractionResult) extractionResult {
 	if len(next.Rows) == 0 {
 		return current
 	}
@@ -232,7 +232,47 @@ func betterCandidate(current, next extractionResult) extractionResult {
 		}
 	}
 	next.Confidence = scoreForRows(next.Rows, next.Confidence) * (0.6 + 0.4*coverage/float64(len(next.Rows)))
-	next.Confidence += math.Log1p(float64(len(next.Rows))) * 0.08 // many repeated rows beat a single meta row
+	// Declared recency beats raw row count: a small feed with today's pubDate
+	// outranks a huge sitemap with placeholder or missing dates. A page-edit
+	// (lastmod) time only proves the page was touched, so it counts half and
+	// never beats a real publication time when choosing between rungs.
+	dated, weight := 0, 0.0
+	pubFresh, editFresh := time.Time{}, time.Time{}
+	for _, r := range next.Rows {
+		t, ok := parseFeedTime(r.Values["date"])
+		if !ok {
+			continue
+		}
+		dated++
+		if r.Evidence.DateSource == "edit" {
+			weight += 0.5
+			if t.After(editFresh) {
+				editFresh = t
+			}
+		} else {
+			weight++
+			if t.After(pubFresh) {
+				pubFresh = t
+			}
+		}
+	}
+	if dated > 0 {
+		fresh, strong := editFresh, false
+		if !pubFresh.IsZero() {
+			fresh, strong = pubFresh, true
+		}
+		next.Confidence += 0.15 + 0.25*weight/float64(len(next.Rows))
+		age := time.Since(fresh)
+		if age < 7*24*time.Hour {
+			next.Confidence += 0.25
+		} else if age < 30*24*time.Hour {
+			next.Confidence += 0.1
+		}
+		if !strong {
+			next.Confidence -= 0.1 // edit times are weaker evidence of news recency
+		}
+	}
+	next.Confidence += math.Log1p(float64(len(next.Rows))) * 0.03
 	if next.Confidence > 0.99 {
 		next.Confidence = 0.99
 	}
@@ -242,7 +282,7 @@ func betterCandidate(current, next extractionResult) extractionResult {
 	return current
 }
 
-func runExtraction(rawURL string, fields []string, args map[string]any) (extractionResult, error) {
+func extractFromURL(rawURL string, fields []string, args map[string]any) (extractionResult, error) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return extractionResult{}, fmt.Errorf("no url given")
@@ -275,35 +315,44 @@ func runExtraction(rawURL string, fields []string, args map[string]any) (extract
 	listMode := args["_list_mode"] == true
 	var best extractionResult
 	candidates := []extractionResult{
-		resultFromRows(u, fields, "cms_json", 0.93, func() []extractRow {
-			r, w := rowsFromCMSJSON(ctx, doc, finalURL, fields)
+		newExtractionResult(u, fields, "cms_json", 0.93, func() []extractRow {
+			r, w := rowsFromDeclaredJSON(ctx, doc, finalURL, fields)
 			warnings = append(warnings, w...)
 			return r
 		}(), nil),
-		resultFromRows(u, fields, "feed", 0.9, func() []extractRow {
-			r, w := rowsFromPageFeeds(ctx, doc, finalURL, fields)
+		newExtractionResult(u, fields, "feed", 0.9, func() []extractRow {
+			r, w := rowsFromDeclaredFeed(ctx, doc, finalURL, fields)
 			warnings = append(warnings, w...)
 			return r
 		}(), nil),
-		resultFromRows(u, fields, "sitemap", 0.85, func() []extractRow {
-			r, w := rowsFromSitemap(ctx, finalURL, fields)
+		newExtractionResult(u, fields, "sitemap", 0.85, func() []extractRow {
+			r, w := rowsFromSitemapURLs(ctx, finalURL, fields)
 			warnings = append(warnings, w...)
 			return r
 		}(), nil),
-		resultFromRows(u, fields, "json_ld", 0.92, rowsFromJSONLD(doc, fields), nil),
-		resultFromRows(u, fields, "embedded_json", 0.78, rowsFromNextData(doc, fields), nil),
-		resultFromRows(u, fields, "dom_miner", 0.6, rowsFromDOMMiner(doc, fields, base), nil),
+		newExtractionResult(u, fields, "json_ld", 0.92, rowsFromJSONLD(doc, fields), nil),
+		newExtractionResult(u, fields, "embedded_json", 0.78, rowsFromNextData(doc, fields), nil),
+		newExtractionResult(u, fields, "dom_miner", 0.6, rowsFromRepeatedSiblings(doc, fields, base), nil),
 	}
 	if !listMode {
-		candidates = append(candidates, resultFromRows(u, fields, "opengraph", 0.8, rowsFromOpenGraph(doc, fields), nil))
+		candidates = append(candidates, newExtractionResult(u, fields, "opengraph", 0.8, rowsFromOpenGraph(doc, fields), nil))
 	}
 	for _, c := range candidates {
 		if err := ctx.Err(); err != nil {
 			return extractionResult{}, err
 		}
-		best = betterCandidate(best, c)
+		best = preferRicherRows(best, c)
 	}
 	if len(best.Rows) > 0 {
+		// A page-level declared publication date is valid evidence for every row
+		// on that page, including rows mined from its DOM.
+		if pageDate := declaredPageDate(doc); pageDate != "" {
+			for i := range best.Rows {
+				if strings.TrimSpace(best.Rows[i].Values["date"]) == "" {
+					best.Rows[i].Values["date"] = pageDate
+				}
+			}
+		}
 		best.Warnings = append(best.Warnings, warnings...)
 		return best, nil
 	}
@@ -312,10 +361,10 @@ func runExtraction(rawURL string, fields []string, args map[string]any) (extract
 	if err := ctx.Err(); err != nil {
 		return extractionResult{}, err
 	}
-	rows, mWarnings, method := rowsFromModel(doc, finalURL, snippet, fields, base, domain)
+	rows, mWarnings, method := rowsFromModelRecipe(doc, finalURL, snippet, fields, base, domain)
 	warnings = append(warnings, mWarnings...)
 	if len(rows) > 0 {
-		res := resultFromRows(u, fields, method, 0.7, rows, warnings)
+		res := newExtractionResult(u, fields, method, 0.7, rows, warnings)
 		return res, nil
 	}
 
@@ -331,10 +380,10 @@ func runExtraction(rawURL string, fields []string, args map[string]any) (extract
 		jsDoc, perr := parseHTML(jsPage)
 		if perr == nil {
 			for _, c := range []extractionResult{
-				resultFromRows(u, fields, "json_ld+js", 0.9, rowsFromJSONLD(jsDoc, fields), nil),
-				resultFromRows(u, fields, "dom_miner+js", 0.58, rowsFromDOMMiner(jsDoc, fields, base), nil),
+				newExtractionResult(u, fields, "json_ld+js", 0.9, rowsFromJSONLD(jsDoc, fields), nil),
+				newExtractionResult(u, fields, "dom_miner+js", 0.58, rowsFromRepeatedSiblings(jsDoc, fields, base), nil),
 			} {
-				best = betterCandidate(best, c)
+				best = preferRicherRows(best, c)
 			}
 			if len(best.Rows) > 0 {
 				best.Warnings = append(best.Warnings, warnings...)
@@ -354,7 +403,7 @@ func runExtraction(rawURL string, fields []string, args map[string]any) (extract
 	}, nil
 }
 
-func extractResultJSON(res extractionResult, max int) string {
+func formatExtractionAsJSON(res extractionResult, max int) string {
 	if max > 0 && len(res.Rows) > max {
 		res.Rows = res.Rows[:max]
 		res.Count = len(res.Rows)
@@ -362,7 +411,7 @@ func extractResultJSON(res extractionResult, max int) string {
 	for i := range res.Rows {
 		id := fmt.Sprintf("R%d", i+1)
 		res.Rows[i].ID = id
-		rememberDetail(id, fmt.Sprintf("%s\n%s\n%s", id, res.Rows[i].Values["title"], res.Rows[i].Values["url"]))
+		storeDetail(id, fmt.Sprintf("%s\n%s\n%s", id, res.Rows[i].Values["title"], res.Rows[i].Values["url"]))
 	}
 	b, err := json.MarshalIndent(res, "", "  ")
 	if err != nil {

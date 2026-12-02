@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/antchfx/htmlquery"
@@ -15,10 +15,14 @@ import (
 // Extraction is deliberately evidence-bearing: every row says how it was
 // found, so a small model can quote it and the MCP can validate it.
 type extractEvidence struct {
-	Method string  `json:"method"`
-	Source string  `json:"source,omitempty"`
-	XPath  string  `json:"xpath,omitempty"`
-	Score  float64 `json:"score"`
+	Method string `json:"method"`
+	Source string `json:"source,omitempty"`
+	XPath  string `json:"xpath,omitempty"`
+	// DateSource is "publication" for a declared publish time, "edit" for a
+	// mere page-edit (lastmod) timestamp, and empty when unknown. It lets the
+	// output say "updated" instead of "published" when that is all we know.
+	DateSource string  `json:"date_source,omitempty"`
+	Score      float64 `json:"score"`
 }
 
 type extractRow struct {
@@ -152,6 +156,9 @@ func scalarString(v any) string {
 		return fmt.Sprintf("%v", x)
 	case map[string]any:
 		if s, ok := x["rendered"].(string); ok {
+			return reSpace.ReplaceAllString(strings.TrimSpace(stripInvisible(s)), " ")
+		}
+		if s, ok := x["name"].(string); ok {
 			return reSpace.ReplaceAllString(strings.TrimSpace(stripInvisible(s)), " ")
 		}
 		if u, ok := x["@id"].(string); ok {
@@ -433,7 +440,7 @@ func rowFromElement(n *html.Node, fields []string, base string, ev extractEviden
 	return extractRow{Values: vals, Evidence: ev}, true
 }
 
-func rowsFromDOMMiner(doc *html.Node, fields []string, base string) []extractRow {
+func rowsFromRepeatedSiblings(doc *html.Node, fields []string, base string) []extractRow {
 	type group struct {
 		nodes   []*html.Node
 		score   float64
@@ -521,7 +528,7 @@ func scoreForRows(rows []extractRow, base float64) float64 {
 	return score
 }
 
-func resultFromRows(url string, fields []string, method string, base float64, rows []extractRow, warnings []string) extractionResult {
+func newExtractionResult(url string, fields []string, method string, base float64, rows []extractRow, warnings []string) extractionResult {
 	if warnings == nil {
 		warnings = []string{}
 	}
@@ -532,13 +539,39 @@ func resultFromRows(url string, fields []string, method string, base float64, ro
 	}
 }
 
-// formatExtractionAsList keeps list_site_news's familiar output while adding
+// formatHeadlinesAsList keeps list_site_news's familiar output while adding
 // the ladder's method/confidence so a small model knows how to judge it.
-func formatExtractionAsList(res extractionResult, contains string, max int) string {
+func formatHeadlinesAsList(res extractionResult, contains string, max int) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("Site: %s\n", res.URL))
 	sb.WriteString(fmt.Sprintf("Method: %s\n", res.Method))
 	sb.WriteString(fmt.Sprintf("Confidence: %.2f\n", res.Confidence))
+	dated, edited, freshest := 0, 0, time.Time{}
+	for _, r := range res.Rows {
+		if t, ok := parseFeedTime(r.Values["date"]); ok {
+			dated++
+			if r.Evidence.DateSource == "edit" {
+				edited++
+			}
+			if t.After(freshest) {
+				freshest = t
+			}
+		}
+	}
+	switch {
+	case dated == 0:
+		sb.WriteString("Recency: no dates declared - publisher order only (not guaranteed chronological)\n")
+	case edited == dated:
+		sb.WriteString(fmt.Sprintf("Recency: %d/%d page-edit times only (not publication dates), newest edit %s (%s)\n",
+			dated, len(res.Rows), freshest.Format("2006-01-02"), relativeTime(freshest)))
+	default:
+		line := fmt.Sprintf("Recency: %d/%d dated, newest %s (%s)",
+			dated, len(res.Rows), freshest.Format("2006-01-02"), relativeTime(freshest))
+		if edited > 0 {
+			line += fmt.Sprintf(" (%d only page-edit times)", edited)
+		}
+		sb.WriteString(line + "\n")
+	}
 	total := len(res.Rows)
 	rows := res.Rows
 	needle := normalizeForMatch(strings.TrimSpace(contains))
@@ -561,13 +594,21 @@ func formatExtractionAsList(res extractionResult, contains string, max int) stri
 	}
 	for i, r := range rows {
 		id := fmt.Sprintf("S%d", i+1)
-		sb.WriteString(fmt.Sprintf("\n%s. %s\n   %s\n", id, r.Values["title"], r.Values["url"]))
-		rememberDetail(id, fmt.Sprintf("%s\n%s\n%s", id, r.Values["title"], r.Values["url"]))
+		when := ""
+		if t, ok := parseFeedTime(r.Values["date"]); ok {
+			verb := "published"
+			if r.Evidence.DateSource == "edit" {
+				verb = "updated" // lastmod proves an edit, not a publication
+			}
+			when = " (" + verb + " " + relativeTime(t) + ")"
+		}
+		sb.WriteString(fmt.Sprintf("\n%s. %s%s\n   %s\n", id, r.Values["title"], when, r.Values["url"]))
+		storeDetail(id, fmt.Sprintf("%s\n%s\n%s", id, r.Values["title"], r.Values["url"]))
 	}
 	if len(res.Warnings) > 0 {
 		sb.WriteString(renderWarningsLine(res.Warnings))
 	}
-	sb.WriteString(fmt.Sprintf("\nnext: expand(id=\"S1\") or read_page(url=\"%s\")", firstRowURL(rows)))
+	sb.WriteString(fmt.Sprintf("\nnext: show_detail(id=\"S1\") or read_article(url=\"%s\")", firstRowURL(rows)))
 	return sb.String()
 }
 
@@ -576,13 +617,4 @@ func firstRowURL(rows []extractRow) string {
 		return ""
 	}
 	return rows[0].Values["url"]
-}
-
-func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }

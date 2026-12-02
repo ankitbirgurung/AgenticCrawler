@@ -35,9 +35,9 @@ func rssItemLink(it rssItem) string {
 	return strings.TrimSpace(it.Guid)
 }
 
-// runRSSSearch is the shared RSS fetch/parse path for all news engines.
+// formatRSSSearch is the shared RSS fetch/parse path for all news engines.
 // It routes through publicClient so SSRF protection and pinned dialing apply.
-func runRSSSearch(query, endpoint, sourceLabel string, max int, rewrite func(string) string, attempts int) (string, error) {
+func formatRSSSearch(query, endpoint, sourceLabel string, max int, rewrite func(string) string, attempts int) (string, error) {
 	ctx := context.Background()
 	const feedLimit = 10 * 1024 * 1024
 	var lastErr error
@@ -98,15 +98,8 @@ func runRSSSearch(query, endpoint, sourceLabel string, max int, rewrite func(str
 	return "", fmt.Errorf("RSS search for %q failed after %d attempts: %w", query, attempts, lastErr)
 }
 
-func googleRSSSearch(query string, max int) (string, error) {
-	query = strings.TrimSpace(query)
-	endpoint := "https://news.google.com/rss/search?q=" + url.QueryEscape(query) +
-		"&hl=en-US&gl=US&ceid=US:en"
-	return runRSSSearch(query, endpoint, "Google News RSS", max, nil, 3)
-}
-
-// bingRealLink unwraps Bing's apiclick.aspx redirect to the real article URL.
-func bingRealLink(raw string) string {
+// unwrapBingRedirect unwraps Bing's apiclick.aspx redirect to the real article URL.
+func unwrapBingRedirect(raw string) string {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -124,13 +117,6 @@ func bingRealLink(raw string) string {
 		return decoded
 	}
 	return actual
-}
-
-func searchBingNews(query string, max int) (string, error) {
-	query = strings.TrimSpace(query)
-	endpoint := "https://www.bing.com/news/search?q=" + url.QueryEscape(query) +
-		"&format=rss&setlang=en-US&cc=US"
-	return runRSSSearch(query, endpoint, "Bing News RSS", max, bingRealLink, 3)
 }
 
 // ---------- multi-feed trend analysis ----------
@@ -213,7 +199,7 @@ func parseFeedBody(body []byte) ([]feedItem, error) {
 	return nil, fmt.Errorf("no RSS <item> or Atom <entry> elements found")
 }
 
-func fetchFeedSource(src feedSource, perFeed int) feedResult {
+func fetchOneFeed(src feedSource, perFeed int) feedResult {
 	res := feedResult{Name: src.Name}
 	body, err := fetchFeedCached(context.Background(), src.URL, 8*1024*1024)
 	if err != nil {
@@ -308,7 +294,7 @@ type termCount struct {
 	N    int
 }
 
-func commonTerms(results []feedResult, top int) []termCount {
+func countCommonTerms(results []feedResult, top int) []termCount {
 	counts := map[string]int{}
 	for _, r := range results {
 		for _, it := range r.Items {
@@ -335,16 +321,16 @@ func commonTerms(results []feedResult, top int) []termCount {
 	return out
 }
 
-// feedTrends fetches several feeds in parallel and returns grouped headlines
+// formatFeedTrends fetches several feeds in parallel and returns grouped headlines
 // plus common-term counts so the chat model can summarise the trend.
-func feedTrends(sources []feedSource, perFeed, topTerms int) string {
+func formatFeedTrends(sources []feedSource, perFeed, topTerms int) string {
 	results := make([]feedResult, len(sources))
 	var wg sync.WaitGroup
 	for i, src := range sources {
 		wg.Add(1)
 		go func(i int, src feedSource) {
 			defer wg.Done()
-			results[i] = fetchFeedSource(src, perFeed)
+			results[i] = fetchOneFeed(src, perFeed)
 		}(i, src)
 	}
 	wg.Wait()
@@ -369,7 +355,7 @@ func feedTrends(sources []feedSource, perFeed, topTerms int) string {
 			sb.WriteString(fmt.Sprintf("%d. %s\n   %s\n", i+1, it.Title, it.Link))
 		}
 	}
-	terms := commonTerms(results, topTerms)
+	terms := countCommonTerms(results, topTerms)
 	if len(terms) > 0 {
 		sb.WriteString("\n## Common terms in these headlines\n")
 		parts := make([]string, 0, len(terms))
@@ -394,7 +380,7 @@ func feedTrends(sources []feedSource, perFeed, topTerms int) string {
 		sb.WriteString(formatClusters(clusters, 8, 0))
 	}
 	recordItems(hist)
-	sb.WriteString("\nnext: briefing(topic=\"...\") or whats_new(since=\"24h\")")
+	sb.WriteString("\nnext: brief_topic(topic=\"...\") or history_since(since=\"24h\")")
 	return sb.String()
 }
 

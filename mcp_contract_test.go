@@ -104,9 +104,9 @@ func TestMCPContract(t *testing.T) {
 		t.Fatalf("tools/list result invalid: %v", err)
 	}
 	want := map[string]bool{
-		"search_news": false, "feed_trends": false, "briefing": false,
-		"research": false, "whats_new": false, "expand": false,
-		"extract": false, "list_site_news": false, "read_page": false,
+		"find_headlines": false, "scan_feeds": false, "brief_topic": false,
+		"digest_topic": false, "history_since": false, "show_detail": false,
+		"extract_fields": false, "list_headlines": false, "read_article": false,
 	}
 	seen := map[string]bool{}
 	for _, tool := range tl.Tools {

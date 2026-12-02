@@ -21,8 +21,8 @@ import (
 )
 
 func TestDoctorOutput(t *testing.T) {
-	out := doctor()
-	for _, want := range []string{"Inkling doctor", "LM Studio:", "Model probe:", "Policy:", "Feeds checked:", "next:"} {
+	out := check_server()
+	for _, want := range []string{"Inkling server diagnostics", "LM Studio:", "Model probe:", "Policy:", "Feeds checked:", "next:"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("doctor missing %q: %s", want, out)
 		}
@@ -37,11 +37,11 @@ func TestVerifyClaim(t *testing.T) {
 		fmt.Fprint(w, `<html><body><h1>Story</h1><p>The bridge opened in November 2026.</p></body></html>`)
 	}))
 	defer srv.Close()
-	yes := verifyClaim(srv.URL, "bridge opened in November 2026")
+	yes := checkClaimOnPage(srv.URL, "bridge opened in November 2026")
 	if !strings.Contains(yes, "verified: true") || !strings.Contains(yes, "evidence:") {
 		t.Fatalf("verify true failed: %s", yes)
 	}
-	no := verifyClaim(srv.URL, "the moon is made of cheese")
+	no := checkClaimOnPage(srv.URL, "the moon is made of cheese")
 	if !strings.Contains(no, "verified: false") {
 		t.Fatalf("verify false failed: %s", no)
 	}
@@ -131,7 +131,7 @@ func TestConcurrentRequestsAndCancellation(t *testing.T) {
 	lines := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
-		fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_page","arguments":{"url":%q}}}`, slow.URL+"/slow"),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_article","arguments":{"url":%q}}}`, slow.URL+"/slow"),
 	}
 	for _, l := range lines {
 		if _, err := io.WriteString(stdin, l+"\n"); err != nil {
@@ -188,7 +188,7 @@ func TestConcurrentRequestsAndCancellation(t *testing.T) {
 }
 
 func TestExtractJSONObject(t *testing.T) {
-	if got := extractJSONObject("noise {\"ok\":true} trailing"); got != `{"ok":true}` {
-		t.Fatalf("extractJSONObject = %q", got)
+	if got := firstJSONObject("noise {\"ok\":true} trailing"); got != `{"ok":true}` {
+		t.Fatalf("firstJSONObject = %q", got)
 	}
 }

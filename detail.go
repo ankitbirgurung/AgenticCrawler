@@ -12,7 +12,7 @@ var detailStore = struct {
 	m map[string]string
 }{m: map[string]string{}}
 
-func rememberDetail(id, text string) {
+func storeDetail(id, text string) {
 	if strings.TrimSpace(id) == "" {
 		return
 	}
@@ -21,15 +21,15 @@ func rememberDetail(id, text string) {
 	detailStore.Unlock()
 }
 
-func getDetail(id string) (string, bool) {
+func loadDetail(id string) (string, bool) {
 	detailStore.Lock()
 	defer detailStore.Unlock()
 	s, ok := detailStore.m[strings.TrimSpace(id)]
 	return s, ok
 }
 
-// clipForBudget limits output by an approximate token count (4 chars/token).
-func clipForBudget(s string, tokens int) string {
+// truncateToTokenBudget limits output by an approximate token count (4 chars/token).
+func truncateToTokenBudget(s string, tokens int) string {
 	if tokens <= 0 {
 		return s
 	}
@@ -37,7 +37,7 @@ func clipForBudget(s string, tokens int) string {
 	if limit <= 0 || len(s) <= limit {
 		return s
 	}
-	return s[:limit] + "\n[truncated - use expand(id) or raise budget_tokens]"
+	return s[:limit] + "\n[truncated - use show_detail(id) or raise budget_tokens]"
 }
 
 func nextHint(s string) string {

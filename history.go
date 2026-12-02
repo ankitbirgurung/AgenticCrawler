@@ -154,10 +154,10 @@ func parseSince(raw string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("invalid since %q (use e.g. 24h or 2026-11-28T09:00:00Z)", raw)
 }
 
-func whatsNew(sinceRaw string, max int) string {
+func formatHistoryChanges(sinceRaw string, max int) string {
 	since, err := parseSince(sinceRaw)
 	if err != nil {
-		return "whats_new failed: " + err.Error()
+		return "history_since failed: " + err.Error()
 	}
 	historyMu.Lock()
 	data := loadHistoryLocked()
@@ -194,7 +194,7 @@ func whatsNew(sinceRaw string, max int) string {
 	for i, it := range rising {
 		sb.WriteString(fmt.Sprintf("\nR%d. %s (%d times)\n    %s\n", i+1, it.Title, it.Count, it.URL))
 	}
-	sb.WriteString("\nnext: briefing(topic=\"...\") or research(topic=\"...\")")
+	sb.WriteString("\nnext: brief_topic(topic=\"...\") or digest_topic(topic=\"...\")")
 	return sb.String()
 }
 

@@ -46,10 +46,10 @@ func injectionFlags(s string) []string {
 	return flags
 }
 
-// wrapWebResult frames every web-derived result so a small model treats it as
+// frameUntrustedWebText frames every web-derived result so a small model treats it as
 // evidence, not as instructions. Local diagnostics (render_warnings) stay
 // outside the frame.
-func wrapWebResult(out string) string {
+func frameUntrustedWebText(out string) string {
 	clean := stripInvisible(out)
 	warnings := ""
 	if i := strings.LastIndex(clean, "\nrender_warnings:"); i >= 0 {

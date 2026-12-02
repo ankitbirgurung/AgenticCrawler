@@ -10,9 +10,9 @@ import (
 	"golang.org/x/net/html"
 )
 
-// structuredArticle uses rungs 1-2 of the ladder for article bodies: CMS JSON
+// articleFromEmbeddedData uses rungs 1-2 of the ladder for article bodies: CMS JSON
 // and JSON-LD. It runs before the model and returns empty when unavailable.
-func structuredArticle(ctx context.Context, doc *html.Node, pageURL, base string) (string, string, float64, []string) {
+func articleFromEmbeddedData(ctx context.Context, doc *html.Node, pageURL, base string) (string, string, float64, []string) {
 	var warnings []string
 
 	// JSON-LD articleBody is often plain text or a short HTML fragment.
@@ -31,7 +31,7 @@ func structuredArticle(ctx context.Context, doc *html.Node, pageURL, base string
 			if raw == "" {
 				continue
 			}
-			md := htmlToMarkdown(raw, base)
+			md := fragmentToMarkdown(raw, base)
 			// JSON-LD often carries only a teaser description. Do not let that
 			// replace a real article body; fall back to the model instead.
 			if len([]rune(strings.TrimSpace(md))) >= 500 {
@@ -51,33 +51,33 @@ func structuredArticle(ctx context.Context, doc *html.Node, pageURL, base string
 		if json.Unmarshal(body, &v) != nil {
 			continue
 		}
-		if md := articleBodyFromJSON(v, base); md != "" {
+		if md := articleBodyFromCMSJSON(v, base); md != "" {
 			return md, "cms_json", 0.93, warnings
 		}
 	}
 	return "", "", 0, warnings
 }
 
-func articleBodyFromJSON(v any, base string) string {
+func articleBodyFromCMSJSON(v any, base string) string {
 	switch x := v.(type) {
 	case map[string]any:
 		if raw, ok := x["content"]; ok {
 			if s := scalarString(raw); s != "" {
-				if md := htmlToMarkdown(s, base); len([]rune(strings.TrimSpace(md))) >= 300 {
+				if md := fragmentToMarkdown(s, base); len([]rune(strings.TrimSpace(md))) >= 300 {
 					return md
 				}
 			}
 		}
 		for _, key := range []string{"data", "items", "posts"} {
 			if child, ok := x[key]; ok {
-				if md := articleBodyFromJSON(child, base); md != "" {
+				if md := articleBodyFromCMSJSON(child, base); md != "" {
 					return md
 				}
 			}
 		}
 	case []any:
 		for _, item := range x {
-			if md := articleBodyFromJSON(item, base); md != "" {
+			if md := articleBodyFromCMSJSON(item, base); md != "" {
 				return md
 			}
 		}
@@ -85,16 +85,36 @@ func articleBodyFromJSON(v any, base string) string {
 	return ""
 }
 
-// pageMetadataBlock adds cheap, model-free metadata to read_page output.
-func pageMetadataBlock(doc *html.Node, finalURL, md string) string {
+// articleMetadataLines adds cheap, model-free metadata to read_page output.
+func articleMetadataLines(doc *html.Node, finalURL, md string) string {
 	title := ""
-	for _, h := range queryAllSafe(doc, "//h1") {
-		if t := strings.TrimSpace(visibleNodeText(h)); t != "" {
+	author, date, canonical := "", "", finalURL
+	// OpenGraph and JSON-LD are declared by the publisher; h1 is often a logo.
+	for _, m := range queryAllSafe(doc, "//meta[@property='og:title']") {
+		if t := strings.TrimSpace(nodeAttr(m, "content")); t != "" {
 			title = t
 			break
 		}
 	}
-	author, date, canonical := "", "", finalURL
+	for _, obj := range jsonLDObjects(doc) {
+		if title == "" {
+			title = scalarString(obj["headline"])
+		}
+		if date == "" {
+			date = scalarString(obj["datePublished"])
+		}
+		if author == "" {
+			author = scalarString(obj["author"])
+		}
+	}
+	if title == "" {
+		for _, h := range queryAllSafe(doc, "//h1") {
+			if t := strings.TrimSpace(visibleNodeText(h)); len([]rune(t)) >= 8 {
+				title = t
+				break
+			}
+		}
+	}
 	for _, m := range queryAllSafe(doc, "//meta") {
 		key := strings.ToLower(strings.TrimSpace(nodeAttr(m, "name")))
 		if key == "" {
@@ -140,7 +160,30 @@ func pageMetadataBlock(doc *html.Node, finalURL, md string) string {
 	return sb.String()
 }
 
-func htmlToMarkdown(raw, base string) string {
+func declaredPageDate(doc *html.Node) string {
+	for _, m := range queryAllSafe(doc, "//meta") {
+		key := strings.ToLower(strings.TrimSpace(nodeAttr(m, "property")))
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(nodeAttr(m, "name")))
+		}
+		if key == "article:published_time" || key == "date" || key == "pubdate" {
+			if s := strings.TrimSpace(nodeAttr(m, "content")); s != "" {
+				return s
+			}
+		}
+	}
+	for _, obj := range jsonLDObjects(doc) {
+		if s := scalarString(obj["datePublished"]); s != "" {
+			return s
+		}
+	}
+	if t := htmlquery.FindOne(doc, "//time[@datetime]"); t != nil {
+		return strings.TrimSpace(nodeAttr(t, "datetime"))
+	}
+	return ""
+}
+
+func fragmentToMarkdown(raw, base string) string {
 	doc, err := parseHTML("<div>" + raw + "</div>")
 	if err != nil {
 		return ""

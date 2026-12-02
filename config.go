@@ -45,7 +45,6 @@ func lmBaseURL() string {
 	return strings.TrimRight(envString("INKLING_LM_ENDPOINT", defaultLMBase), "/")
 }
 
-func lmChatEndpoint() string        { return lmBaseURL() + "/v1/chat/completions" }
 func lmCompletionsEndpoint() string { return lmBaseURL() + "/v1/completions" }
 func lmModelsEndpoint() string      { return lmBaseURL() + "/api/v1/models" }
 

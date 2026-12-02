@@ -77,7 +77,7 @@ func TestPickBestSitemapByFreshness(t *testing.T) {
 	}))
 	defer recent.Close()
 
-	got := pickBestSitemap(context.Background(), []string{old.URL + "/sitemap.xml", recent.URL + "/sitemap.xml"})
+	got := selectFreshestSitemap(context.Background(), []string{old.URL + "/sitemap.xml", recent.URL + "/sitemap.xml"})
 	if got != recent.URL+"/sitemap.xml" {
 		t.Fatalf("picked %q, want recent sitemap", got)
 	}

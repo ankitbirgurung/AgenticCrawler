@@ -69,7 +69,7 @@ func TestHistoryAndWhatsNew(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.json")
 	t.Setenv("INKLING_HISTORY_FILE", path)
 	recordItems([]historyItem{{URL: "https://x.test/a", Title: "Story A", Source: "One"}})
-	out := whatsNew("24h", 5)
+	out := formatHistoryChanges("24h", 5)
 	if !strings.Contains(out, "Story A") || !strings.Contains(out, "next:") {
 		t.Fatalf("whats_new output: %s", out)
 	}
@@ -82,11 +82,11 @@ func TestHistoryAndWhatsNew(t *testing.T) {
 }
 
 func TestDetailStoreAndBudget(t *testing.T) {
-	rememberDetail("T1", "full detail")
-	if s, ok := getDetail("T1"); !ok || s != "full detail" {
+	storeDetail("T1", "full detail")
+	if s, ok := loadDetail("T1"); !ok || s != "full detail" {
 		t.Fatalf("detail = %q %v", s, ok)
 	}
-	if s := clipForBudget(strings.Repeat("x", 100), 10); !strings.HasPrefix(s, strings.Repeat("x", 40)) || !strings.Contains(s, "truncated") {
+	if s := truncateToTokenBudget(strings.Repeat("x", 100), 10); !strings.HasPrefix(s, strings.Repeat("x", 40)) || !strings.Contains(s, "truncated") {
 		t.Fatalf("budget clip failed: %q", s)
 	}
 }
@@ -96,19 +96,21 @@ func TestToolNamesAndAliases(t *testing.T) {
 	for _, tool := range tools {
 		names[tool.Name] = true
 	}
-	for _, want := range []string{"search_news", "briefing", "research", "whats_new", "expand", "extract"} {
+	for _, want := range []string{"find_headlines", "brief_topic", "digest_topic", "history_since", "show_detail", "extract_fields"} {
 		if !names[want] {
 			t.Errorf("missing tool %s", want)
 		}
 	}
-	if names["search_google_news"] || names["search_bing_news"] {
-		t.Fatal("old search tools should be aliases, not advertised")
-	}
-	for alias, want := range map[string]string{
-		"search_google_news": "search_news", "search_bing_news": "search_news", "bing_search": "search_news",
+	for _, old := range []string{
+		"search_news", "search_google_news", "search_bing_news", "feed_trends",
+		"whats_new", "briefing", "research", "expand", "doctor", "verify_claim",
+		"extract", "list_site_news", "read_page",
 	} {
-		if got := canonicalToolName(alias); got != want {
-			t.Errorf("alias %s -> %s, want %s", alias, got, want)
+		if names[old] {
+			t.Errorf("old tool %s is still advertised", old)
+		}
+		if got := canonicalToolName(old); got != old {
+			t.Errorf("old tool %s still resolves as alias to %s", old, got)
 		}
 	}
 }
@@ -120,8 +122,8 @@ func TestListOutputHasIDsAndNext(t *testing.T) {
 			"title": "A Real Headline", "url": "https://news.test/2026/11/a",
 		}}}, Count: 1,
 	}
-	out := formatExtractionAsList(res, "", 0)
-	if !strings.Contains(out, "S1.") || !strings.Contains(out, "next: expand(id=\"S1\")") {
+	out := formatHeadlinesAsList(res, "", 0)
+	if !strings.Contains(out, "S1.") || !strings.Contains(out, "next: show_detail(id=\"S1\")") {
 		t.Fatalf("list output: %s", out)
 	}
 }
@@ -132,7 +134,7 @@ func TestPageMetadataBlock(t *testing.T) {
 	<meta property="article:published_time" content="2026-11-28T09:12:00Z"/>
 	<link rel="canonical" href="https://news.test/canonical"/>
 	</head><body><h1>Real Headline</h1><p>some body words here</p></body></html>`)
-	block := pageMetadataBlock(doc, "https://news.test/", "some body words here")
+	block := articleMetadataLines(doc, "https://news.test/", "some body words here")
 	for _, want := range []string{"title: Real Headline", "author: Jane Doe", "date: 2026-11-28T09:12:00Z", "canonical: https://news.test/canonical", "words: 4"} {
 		if !strings.Contains(block, want) {
 			t.Fatalf("metadata missing %q: %s", want, block)

@@ -14,7 +14,7 @@ import (
 
 func mustDoc(t *testing.T, s string) *html.Node {
 	t.Helper()
-	d, err := parseHTMLDocument(s)
+	d, err := parseHTML(s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestRowsFromDOMMiner(t *testing.T) {
 	<div class="item"><h3>Beta Product</h3><a href="/shop/b">Beta</a></div>
 	<div class="item"><h3>Gamma Product</h3><a href="/shop/c">Gamma</a></div>
 	</div></body></html>`)
-	rows := rowsFromDOMMiner(doc, []string{"title", "url"}, "https://shop.test/")
+	rows := rowsFromRepeatedSiblings(doc, []string{"title", "url"}, "https://shop.test/")
 	if len(rows) != 3 {
 		t.Fatalf("miner rows = %d, want 3", len(rows))
 	}
@@ -89,11 +89,11 @@ func TestRowsFromDOMMiner(t *testing.T) {
 func TestValidateRecipe(t *testing.T) {
 	doc := mustDoc(t, `<html><body><div class="item"><h3>First Real Headline</h3><a href="/1">one</a></div>
 	<div class="item"><h3>Second Real Headline</h3><a href="/2">two</a></div></body></html>`)
-	rows, err := validateRecipe(doc, "https://news.test/", []string{"title", "url"}, []string{"//div[@class='item']"})
+	rows, err := validateRecipeRows(doc, "https://news.test/", []string{"title", "url"}, []string{"//div[@class='item']"})
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("valid recipe: rows=%d err=%v", len(rows), err)
 	}
-	if _, err := validateRecipe(doc, "https://news.test/", []string{"title", "url"}, []string{"//div[@class='missing']"}); err == nil {
+	if _, err := validateRecipeRows(doc, "https://news.test/", []string{"title", "url"}, []string{"//div[@class='missing']"}); err == nil {
 		t.Fatal("expected validation error for zero matches")
 	}
 }
@@ -137,7 +137,7 @@ func TestExtractFromSitemapAndCMSJSON(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	res, err := runExtraction(srv.URL+"/", []string{"title", "url"}, map[string]any{})
+	res, err := extractFromURL(srv.URL+"/", []string{"title", "url"}, map[string]any{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestExtractFromSitemapAndCMSJSON(t *testing.T) {
 		fmt.Fprint(w, `<html><body><p>plain page</p></body></html>`)
 	}))
 	defer smSrv.Close()
-	res2, err := runExtraction(smSrv.URL+"/", []string{"title", "url"}, map[string]any{})
+	res2, err := extractFromURL(smSrv.URL+"/", []string{"title", "url"}, map[string]any{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,12 +174,12 @@ func TestStructuredArticleRungs(t *testing.T) {
 	t.Setenv("INKLING_ALLOW_LOCAL", "1")
 	long := strings.Repeat("This is a real paragraph of article body text. ", 20)
 	doc := mustDoc(t, `<html><head><script type="application/ld+json">{"@type":"NewsArticle","articleBody":"`+long+`"}</script></head><body></body></html>`)
-	md, method, conf, _ := structuredArticle(context.Background(), doc, "https://news.test/", "https://news.test")
+	md, method, conf, _ := articleFromEmbeddedData(context.Background(), doc, "https://news.test/", "https://news.test")
 	if md == "" || method != "json_ld" || conf < 0.5 {
 		t.Fatalf("json-ld article: method=%q conf=%f chars=%d", method, conf, len(md))
 	}
 	short := mustDoc(t, `<html><head><script type="application/ld+json">{"@type":"NewsArticle","description":"just a teaser"}</script></head><body></body></html>`)
-	if _, method, _, _ := structuredArticle(context.Background(), short, "https://news.test/", "https://news.test"); method != "" {
+	if _, method, _, _ := articleFromEmbeddedData(context.Background(), short, "https://news.test/", "https://news.test"); method != "" {
 		t.Fatalf("teaser description should not be used as article body: %q", method)
 	}
 
@@ -193,7 +193,7 @@ func TestStructuredArticleRungs(t *testing.T) {
 	}))
 	defer srv.Close()
 	page := mustDoc(t, `<html><head><link rel="alternate" type="application/json" href="`+srv.URL+`/api.json"/></head><body></body></html>`)
-	md, method, conf, _ = structuredArticle(context.Background(), page, srv.URL+"/", srv.URL)
+	md, method, conf, _ = articleFromEmbeddedData(context.Background(), page, srv.URL+"/", srv.URL)
 	if md == "" || method != "cms_json" || conf < 0.5 {
 		t.Fatalf("cms article: method=%q conf=%f chars=%d", method, conf, len(md))
 	}
@@ -227,15 +227,15 @@ func TestNewestSitemapSelectionAndLocRepair(t *testing.T) {
 func TestExtractToolRegistered(t *testing.T) {
 	found := false
 	for _, tool := range tools {
-		if tool.Name == "extract" {
+		if tool.Name == "extract_fields" {
 			found = true
 		}
 	}
 	if !found {
 		t.Fatal("extract tool not registered")
 	}
-	if canonicalToolName("scrape") != "extract" {
-		t.Fatal("extract alias missing")
+	if canonicalToolName("scrape") != "scrape" {
+		t.Fatal("legacy alias should no longer resolve")
 	}
 }
 

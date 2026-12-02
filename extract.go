@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -57,31 +56,6 @@ func cleanSnippet(page string, max int) string {
 
 // articleSnippet centers the design prompt on a real article-like link rather
 // than the first heading (which is often a site header/navigation on portals).
-func articleSnippet(page string, max int) string {
-	s := reScript.ReplaceAllString(page, " ")
-	s = reStyle.ReplaceAllString(s, " ")
-	s = reComment.ReplaceAllString(s, " ")
-	idx := -1
-	for _, m := range reArticleLink.FindAllStringSubmatchIndex(s, -1) {
-		if len(m) < 6 {
-			continue
-		}
-		txt := strings.TrimSpace(reSpace.ReplaceAllString(mustStripTags(s[m[4]:m[5]]), " "))
-		if utf8.RuneCountInString(txt) < 12 {
-			continue
-		}
-		idx = m[0]
-		break
-	}
-	if idx < 0 {
-		return cleanSnippet(page, max)
-	}
-	if idx > 500 {
-		s = s[idx-500:]
-	}
-	s = reSpace.ReplaceAllString(s, " ")
-	return cutString(s, max)
-}
 
 func mustStripTags(s string) string {
 	doc, err := parseHTML("<div>" + s + "</div>")
@@ -94,7 +68,7 @@ func mustStripTags(s string) string {
 // pickLoadedModel returns the model to use for design probes: the
 // INKLING_MCP_MODEL env var if set, otherwise the first LLM the user has
 
-func extractXPaths(content string) []string {
+func parseXPathArray(content string) []string {
 	// Structured output gives us a clean JSON object; parse it first.
 	var strict struct {
 		XPaths []string `json:"xpaths"`
@@ -149,7 +123,7 @@ func extractXPaths(content string) []string {
 			}
 		}
 	}
-	if xp := extractXPath(content); xp != "" {
+	if xp := parseFirstXPath(content); xp != "" {
 		return []string{xp}
 	}
 	return nil
@@ -176,7 +150,7 @@ func cleanXPathList(in []string) []string {
 	return out
 }
 
-func extractXPath(content string) string {
+func parseFirstXPath(content string) string {
 	if m := reXPathKey.FindStringSubmatch(content); m != nil {
 		return strings.TrimSpace(m[1])
 	}
@@ -321,195 +295,6 @@ func stepTag(step string) string {
 	return step[:i]
 }
 
-func scrapeSite(rawURL string, contains string, max int, args map[string]any) (string, error) {
-	t0 := time.Now()
-	u := strings.TrimSpace(rawURL)
-	if u == "" {
-		return "", fmt.Errorf("no url given")
-	}
-	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-		u = "https://" + u
-	}
-
-	// No page cache: every scrape fetches the site fresh.
-	page, finalURL, warnings, err := fetchRenderedPage(u, args)
-	if err != nil {
-		return "", fmt.Errorf("could not fetch %s: %w%s", u, err, renderWarningsLine(warnings))
-	}
-
-	base := finalURL
-	if parsed, e := url.Parse(finalURL); e == nil {
-		base = parsed.Scheme + "://" + parsed.Host
-	}
-
-	doc, err := parseHTML(page)
-	if err != nil {
-		return "", fmt.Errorf("HTML parse failed: %v", err)
-	}
-	candidate := headlineCandidateCount(doc)
-	examples := articleExamples(doc, 2)
-	exampleMarkup := strings.Join(examples, "\n---\n")
-	snippet := exampleMarkup
-	if snippet == "" {
-		snippet = articleSnippet(page, 1200)
-	}
-	logf("headline candidates on page: %d, examples=%d", candidate, len(examples))
-
-	type hit struct{ title, url string }
-	extractHits := func(nodes []*html.Node) []hit {
-		seen := map[string]int{}
-		var hits []hit
-		for _, n := range nodes {
-			a := n
-			if !hasAttr(a, "href") {
-				a = htmlquery.FindOne(n, ".//a[@href]")
-			}
-			if a == nil {
-				// The key may have selected the headline INSIDE the link
-				// (e.g. //a/h3): walk up a few levels to the enclosing <a>.
-				p := n.Parent
-				for depth := 0; p != nil && p.Type == html.ElementNode && depth < 3; depth++ {
-					if hasAttr(p, "href") {
-						a = p
-						break
-					}
-					p = p.Parent
-				}
-			}
-			if a == nil {
-				continue
-			}
-			href := strings.TrimSpace(htmlquery.SelectAttr(a, "href"))
-			text := visibleText(a)
-			if href == "" || text == "" {
-				continue
-			}
-			abs := absolute(base, href)
-			if idx, ok := seen[abs]; ok {
-				if utf8.RuneCountInString(text) > utf8.RuneCountInString(hits[idx].title) {
-					hits[idx].title = text
-				}
-				continue
-			}
-			seen[abs] = len(hits)
-			hits = append(hits, hit{title: text, url: abs})
-		}
-		return hits
-	}
-
-	// Merge results from multiple AI-designed patterns; dedupe by URL and keep
-	// the longest (most complete) title seen for that URL.
-	mergeHits := func(dst, src []hit) []hit {
-		idx := map[string]int{}
-		for i, h := range dst {
-			idx[h.url] = i
-		}
-		for _, h := range src {
-			if i, ok := idx[h.url]; ok {
-				if utf8.RuneCountInString(h.title) > utf8.RuneCountInString(dst[i].title) {
-					dst[i].title = h.title
-				}
-				continue
-			}
-			idx[h.url] = len(dst)
-			dst = append(dst, h)
-		}
-		return dst
-	}
-
-	var xp string
-	var nodes []*html.Node
-	var hits []hit
-	var qerr error
-
-	// One structured design answer. If it cannot describe the page, fail clearly
-	// instead of retrying or trying other tools.
-	key, derr := designKeyWithInkling(finalURL, snippet)
-	if derr != nil {
-		return "", derr
-	}
-	patterns := key.XPaths
-	if len(patterns) == 0 {
-		return "", fmt.Errorf("model returned no extraction patterns")
-	}
-	var valid []string
-	var firstErr error
-	var lastNodes []*html.Node
-	for _, raw := range patterns {
-		x := strings.TrimSpace(raw)
-		if !strings.HasPrefix(x, "/") {
-			x = cssToXPath(x)
-		}
-		if x == "" || strings.HasPrefix(x, "/html") ||
-			(strings.HasPrefix(x, "/") && !strings.HasPrefix(x, "//")) {
-			continue
-		}
-		ns, perr := safeQueryAll(doc, x)
-		if perr != nil {
-			if firstErr == nil {
-				firstErr = perr
-			}
-			continue
-		}
-		if len(ns) == 0 {
-			continue
-		}
-		lastNodes = ns
-		valid = append(valid, x)
-		hits = mergeHits(hits, extractHits(ns))
-	}
-	if len(valid) == 0 {
-		if firstErr != nil {
-			return "", fmt.Errorf("all model patterns were invalid XPath: %w", firstErr)
-		}
-		return "", fmt.Errorf("all model patterns matched zero elements")
-	}
-	xp = strings.Join(valid, " | ")
-	nodes, qerr = lastNodes, firstErr
-	logf("design: %d valid patterns, union=%d articles", len(valid), len(hits))
-
-	if len(nodes) == 0 {
-		if qerr != nil {
-			return "", fmt.Errorf("selector %q is invalid XPath: %v", xp, qerr)
-		}
-		return "", fmt.Errorf("selector %q matched 0 elements after retry", xp)
-	}
-	if len(hits) == 0 {
-		return "", fmt.Errorf("selector %q matched %d elements, but none had a usable headline link (text + href) - the page may be JS-rendered or login-walled", xp, len(nodes))
-	}
-
-	totalArticles := len(hits)
-	contains = strings.TrimSpace(contains)
-	if contains != "" {
-		needle := normalizeForMatch(contains)
-		filtered := make([]hit, 0, len(hits))
-		for _, h := range hits {
-			if strings.Contains(normalizeForMatch(h.title), needle) || strings.Contains(normalizeForMatch(h.url), needle) {
-				filtered = append(filtered, h)
-			}
-		}
-		hits = filtered
-		logf("contains=%q filtered %d -> %d articles", contains, totalArticles, len(hits))
-	}
-	if max > 0 && len(hits) > max {
-		hits = hits[:max]
-		logf("max_results=%d truncated to %d articles", max, len(hits))
-	}
-
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Site: %s\n", finalURL))
-	sb.WriteString(fmt.Sprintf("Extraction key (xpath): %s\n", xp))
-	sb.WriteString(fmt.Sprintf("Total articles: %d\n", totalArticles))
-	if len(hits) < totalArticles {
-		sb.WriteString(fmt.Sprintf("Showing: %d\n", len(hits)))
-	}
-	for i, h := range hits {
-		sb.WriteString(fmt.Sprintf("\n%d. %s\n   %s\n", i+1, h.title, h.url))
-	}
-	logf("list_site_news done: %d articles in %s", len(hits), time.Since(t0).Round(time.Millisecond))
-	return sb.String() + renderWarningsLine(warnings), nil
-}
-
 // visibleText returns the human-readable headline of a link, preferring
 // elements explicitly marked as a headline and stripping script/style noise.
 func visibleText(n *html.Node) string {
@@ -537,71 +322,6 @@ func visibleText(n *html.Node) string {
 
 // articleExamples returns outerHTML samples from the most repeated structural
 // groups of links on the page. This is generic DOM evidence, not a selector list.
-func articleExamples(doc *html.Node, limit int) []string {
-	anchors, err := htmlquery.QueryAll(doc, "//a[@href]")
-	if err != nil {
-		return nil
-	}
-	type group struct {
-		nodes []*html.Node
-		chars int
-	}
-	groups := map[string]*group{}
-	for _, a := range anchors {
-		href := strings.TrimSpace(htmlquery.SelectAttr(a, "href"))
-		lh := strings.ToLower(href)
-		text := visibleText(a)
-		if href == "" || lh == "#" || strings.HasPrefix(lh, "javascript:") ||
-			strings.HasPrefix(lh, "mailto:") || utf8.RuneCountInString(text) < 12 ||
-			inSemanticChrome(a) {
-			continue
-		}
-		sig := linkSignature(a)
-		if sig == "" {
-			continue
-		}
-		g := groups[sig]
-		if g == nil {
-			g = &group{}
-			groups[sig] = g
-		}
-		g.nodes = append(g.nodes, a)
-		g.chars += utf8.RuneCountInString(text)
-	}
-
-	var ranked []*group
-	for _, g := range groups {
-		if len(g.nodes) >= 3 {
-			ranked = append(ranked, g)
-		}
-	}
-	sort.Slice(ranked, func(i, j int) bool {
-		ai, aj := ranked[i].chars/len(ranked[i].nodes), ranked[j].chars/len(ranked[j].nodes)
-		if ai != aj {
-			return ai > aj
-		}
-		return len(ranked[i].nodes) > len(ranked[j].nodes)
-	})
-
-	var out []string
-	for _, g := range ranked {
-		if len(out) >= limit {
-			break
-		}
-		a := g.nodes[0]
-		var b bytes.Buffer
-		card := a
-		for p := a.Parent; p != nil; p = p.Parent {
-			if p.Type == html.ElementNode && strings.EqualFold(p.Data, "article") {
-				card = p
-				break
-			}
-		}
-		_ = html.Render(&b, card)
-		out = append(out, cutString(b.String(), 600))
-	}
-	return out
-}
 
 func inSemanticChrome(n *html.Node) bool {
 	for p := n; p != nil; p = p.Parent {
@@ -621,18 +341,6 @@ func inSemanticChrome(n *html.Node) bool {
 
 // linkSignature builds a short structural signature from the link's ancestors
 // (tags + literal class attributes). It contains no site-specific vocabulary.
-func linkSignature(a *html.Node) string {
-	p := a.Parent
-	if p == nil {
-		return ""
-	}
-	parts := []string{}
-	for i := 0; p != nil && p.Type == html.ElementNode && i < 2; i++ {
-		parts = append([]string{fmt.Sprintf("%s[%s]", strings.ToLower(p.Data), strings.TrimSpace(nodeAttr(p, "class")))}, parts...)
-		p = p.Parent
-	}
-	return strings.Join(parts, "/")
-}
 
 func headlineCandidateCount(doc *html.Node) int {
 	anchors, err := htmlquery.QueryAll(doc, "//a[@href]")
@@ -655,29 +363,15 @@ func headlineCandidateCount(doc *html.Node) int {
 
 // tryCandidates runs xp plus its mirrored variants and returns the first
 // variant that matches at least one element.
-func tryCandidates(doc *html.Node, xp string) ([]*html.Node, error) {
-	var lastErr error
-	for _, cand := range expandCandidates(xp) {
-		nodes, err := safeQueryAll(doc, cand)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if len(nodes) > 0 {
-			return nodes, nil
-		}
-	}
-	return nil, lastErr
-}
 
 type contentDesign struct {
 	Includes []string
 	Excludes []string
 }
 
-// extractContentDesign parses the structured include/exclude arrays. Legacy
+// parseContentDesign parses the structured include/exclude arrays. Legacy
 // string replies are accepted only as single-element lists.
-func extractContentDesign(content string) (contentDesign, bool) {
+func parseContentDesign(content string) (contentDesign, bool) {
 	trimmed := strings.TrimSpace(content)
 	var arr struct {
 		Include []string `json:"include"`
@@ -751,13 +445,13 @@ func designContentKey(pageURL, snippet string, candidates []string, childEvidenc
 	client := &http.Client{Timeout: 45 * time.Second}
 	start := time.Now()
 	content, finish, err := streamUntil(client, lmCompletionsEndpoint(), body, func(s string) bool {
-		_, ok := extractContentDesign(s)
+		_, ok := parseContentDesign(s)
 		return ok
 	})
 	if err != nil {
 		return contentDesign{}, fmt.Errorf("content design failed: %w", err)
 	}
-	d, ok := extractContentDesign(content)
+	d, ok := parseContentDesign(content)
 	if !ok {
 		return contentDesign{}, fmt.Errorf("model returned no include/exclude JSON (finish=%s): %s", finish, truncate(content, 200))
 	}
@@ -769,12 +463,12 @@ func designContentKey(pageURL, snippet string, candidates []string, childEvidenc
 	return d, nil
 }
 
-// pageToMarkdown fetches a page, asks the loaded model for a content container
+// readPageAsMarkdown fetches a page, asks the loaded model for a content container
 // (and exclusions), and renders just that content as Markdown. No cache.
-// deterministicArticleMD is the model-free content rung: the highest-scoring
+// articleFromProseBlock is the model-free content rung: the highest-scoring
 // prose container. It is used when the model is weak or its design fails local
 // validation. No selectors are stored or retried.
-func deterministicArticleMD(doc *html.Node, base, finalURL string) (string, bool) {
+func articleFromProseBlock(doc *html.Node, base, finalURL string) (string, bool) {
 	node, st := bestContentNode(doc)
 	if node == nil || st.chars < 400 {
 		return "", false
@@ -783,19 +477,19 @@ func deterministicArticleMD(doc *html.Node, base, finalURL string) (string, bool
 	if len([]rune(strings.TrimSpace(md))) < 120 {
 		return "", false
 	}
-	meta := pageMetadataBlock(doc, finalURL, md)
+	meta := articleMetadataLines(doc, finalURL, md)
 	return fmt.Sprintf("method: dom_content\nconfidence: 0.60\n%s\n%s", meta, md), true
 }
 
-func pageFallback(doc *html.Node, base, finalURL string, warnings []string, cause error) (string, error) {
-	if md, ok := deterministicArticleMD(doc, base, finalURL); ok {
+func fallbackToProseBlock(doc *html.Node, base, finalURL string, warnings []string, cause error) (string, error) {
+	if md, ok := articleFromProseBlock(doc, base, finalURL); ok {
 		warnings = append(warnings, "model design failed: "+cause.Error())
 		return md + renderWarningsLine(warnings), nil
 	}
 	return "", fmt.Errorf("%w%s", cause, renderWarningsLine(warnings))
 }
 
-func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
+func readPageAsMarkdown(rawURL string, args map[string]any) (string, error) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return "", fmt.Errorf("no url given")
@@ -819,18 +513,18 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 
 	// Cheap rungs first: if the page declares its article body as JSON-LD or
 	// CMS JSON, no model design is needed.
-	if md, method, confidence, swarnings := structuredArticle(ctxFromArgs(args), doc, finalURL, base); md != "" {
+	if md, method, confidence, swarnings := articleFromEmbeddedData(ctxFromArgs(args), doc, finalURL, base); md != "" {
 		warnings = append(warnings, swarnings...)
-		meta := pageMetadataBlock(doc, finalURL, md)
+		meta := articleMetadataLines(doc, finalURL, md)
 		md = fmt.Sprintf("method: %s\nconfidence: %.2f\n%s\n%s", method, confidence, meta, md)
 		return md + renderWarningsLine(warnings), nil
 	}
 
 	// Adaptive mode: for a model that fails JSON reliably, use the deterministic
 	// DOM content miner instead of asking it for XPaths at all.
-	if modelIsWeak() {
-		if md, ok := deterministicArticleMD(doc, base, finalURL); ok {
-			p := probeModel()
+	if modelIsUnreliable() {
+		if md, ok := articleFromProseBlock(doc, base, finalURL); ok {
+			p := probeModelReliability()
 			warnings = append(warnings, "model rung skipped: adaptive probe marked model "+p.Model+" unreliable")
 			return md + renderWarningsLine(warnings), nil
 		}
@@ -842,7 +536,7 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 	childEvidence := contentChildEvidence(doc, candidates, 4, 8)
 	d, derr := designContentKey(finalURL, snippet, candidates, childEvidence)
 	if derr != nil {
-		return pageFallback(doc, base, finalURL, warnings, derr)
+		return fallbackToProseBlock(doc, base, finalURL, warnings, derr)
 	}
 	var allNodes []*html.Node
 	var includeExprs []string
@@ -856,7 +550,7 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 		}
 		ns, qerr := safeQueryAll(doc, xp)
 		if qerr != nil {
-			return pageFallback(doc, base, finalURL, warnings, fmt.Errorf("include XPath %q is invalid: %w", xp, qerr))
+			return fallbackToProseBlock(doc, base, finalURL, warnings, fmt.Errorf("include XPath %q is invalid: %w", xp, qerr))
 		}
 		if len(ns) == 0 {
 			continue
@@ -865,7 +559,7 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 		includeExprs = append(includeExprs, xp)
 	}
 	if len(allNodes) == 0 {
-		return pageFallback(doc, base, finalURL, warnings, fmt.Errorf("model include XPaths matched no elements"))
+		return fallbackToProseBlock(doc, base, finalURL, warnings, fmt.Errorf("model include XPaths matched no elements"))
 	}
 	// Render the most substantial included container. Extra includes from the
 	// model are not blindly unioned: a wide layout wrapper or category widget
@@ -930,16 +624,16 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 		}
 	}
 	if totalLen > 0 && skippedText*5 > totalLen {
-		return pageFallback(doc, base, finalURL, warnings, fmt.Errorf("exclude patterns %v would remove %d of %d text chars; refusing clipped content",
+		return fallbackToProseBlock(doc, base, finalURL, warnings, fmt.Errorf("exclude patterns %v would remove %d of %d text chars; refusing clipped content",
 			excludeExprs, skippedText, totalLen))
 	}
 	md := normalizeMarkdown(renderMarkdownRoots(roots, skip, base))
 	mdLen := utf8.RuneCountInString(strings.TrimSpace(md))
 	if mdLen < 120 {
-		return pageFallback(doc, base, finalURL, warnings, fmt.Errorf("include XPaths %v produced almost no readable text", includeExprs))
+		return fallbackToProseBlock(doc, base, finalURL, warnings, fmt.Errorf("include XPaths %v produced almost no readable text", includeExprs))
 	}
 	logf("page_to_markdown: %d chars from %s (include=%v exclude=%v)", mdLen, finalURL, includeExprs, excludeExprs)
-	meta := pageMetadataBlock(doc, finalURL, md)
+	meta := articleMetadataLines(doc, finalURL, md)
 	md = fmt.Sprintf("method: model_xpath\nconfidence: %.2f\n%s\n%s", 0.55, meta, md)
 	return md + renderWarningsLine(warnings), nil
 }

@@ -17,24 +17,41 @@ import (
 
 // Rung 1 sources are machine-readable and need no model call and no JS.
 
+// declaredFeedLinks discovers feeds from the page itself. Standard autodiscovery
+// uses <link rel="alternate">, but many publishers expose the feed as a normal
+// anchor. Both are page-declared data - no site names or hardcoded paths.
 func declaredFeedLinks(doc *html.Node, base string) []string {
 	var out []string
 	seen := map[string]bool{}
+	add := func(href string) {
+		u := absolute(base, strings.TrimSpace(href))
+		if u == "" || seen[u] {
+			return
+		}
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Host == "" {
+			return
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
 	for _, l := range queryAllSafe(doc, "//link[@rel='alternate']") {
 		typ := strings.ToLower(nodeAttr(l, "type"))
-		if !strings.Contains(typ, "rss") && !strings.Contains(typ, "atom") && !strings.Contains(typ, "xml") {
-			continue
+		if strings.Contains(typ, "rss") || strings.Contains(typ, "atom") || strings.Contains(typ, "xml") {
+			add(nodeAttr(l, "href"))
 		}
-		href := absolute(base, strings.TrimSpace(nodeAttr(l, "href")))
-		if href != "" && !seen[href] {
-			seen[href] = true
-			out = append(out, href)
+	}
+	// Any in-page link whose href advertises a feed is valid evidence of a feed.
+	for _, a := range queryAllSafe(doc, "//a[@href]") {
+		href := strings.ToLower(strings.TrimSpace(nodeAttr(a, "href")))
+		if strings.Contains(href, "feed") || strings.Contains(href, "rss") || strings.Contains(href, "atom") {
+			add(nodeAttr(a, "href"))
 		}
 	}
 	return out
 }
 
-func rowsFromPageFeeds(ctx context.Context, doc *html.Node, pageURL string, fields []string) ([]extractRow, []string) {
+func rowsFromDeclaredFeed(ctx context.Context, doc *html.Node, pageURL string, fields []string) ([]extractRow, []string) {
 	var rows []extractRow
 	var warnings []string
 	for _, feedURL := range declaredFeedLinks(doc, pageURL) {
@@ -64,11 +81,16 @@ func rowsFromPageFeeds(ctx context.Context, doc *html.Node, pageURL string, fiel
 					vals[f] = it.Title
 				}
 			}
+			// Keep the declared date even when the caller did not request it,
+			// so recency ranking and output hints can still use it.
+			if strings.TrimSpace(it.Date) != "" {
+				vals["date"] = it.Date
+			}
 			if vals["title"] == "" || vals["url"] == "" {
 				continue
 			}
 			rows = append(rows, extractRow{Values: vals, Evidence: extractEvidence{
-				Method: "feed", Source: feedURL, Score: 0.9,
+				Method: "feed", Source: feedURL, DateSource: "publication", Score: 0.9,
 			}})
 		}
 	}
@@ -240,14 +262,14 @@ func newestSitemaps(refs []sitemapRef) {
 		if !ti.Equal(tj) {
 			return ti.After(tj)
 		}
-		return refs[i].Loc < refs[j].Loc
+		return false // preserve publisher order, never alphabetical URL order
 	})
 }
 
 func newestSitemapEntries(entries []sitemapEntry) {
 	dated := false
 	for _, e := range entries {
-		if !sitemapTime(e.LastMod).IsZero() {
+		if !sitemapTime(e.LastMod).IsZero() || !pubTime(e).IsZero() {
 			dated = true
 			break
 		}
@@ -255,22 +277,54 @@ func newestSitemapEntries(entries []sitemapEntry) {
 	if !dated {
 		return
 	}
+	// Tier 0: declared publication time. Tier 1: only an edit (lastmod) time.
+	// Tier 2: undated, kept in publisher order. A page touched a minute ago
+	// proves nothing about when its news appeared, so it cannot outrank a
+	// story with a declared publication time.
+	tier := func(e sitemapEntry) int {
+		if !pubTime(e).IsZero() {
+			return 0
+		}
+		if !sitemapTime(e.LastMod).IsZero() {
+			return 1
+		}
+		return 2
+	}
 	sort.SliceStable(entries, func(i, j int) bool {
-		ti, tj := sitemapEntryTime(entries[i]), sitemapEntryTime(entries[j])
-		if ti.IsZero() != tj.IsZero() {
-			return !ti.IsZero()
+		ti, tj := tier(entries[i]), tier(entries[j])
+		if ti != tj {
+			return ti < tj
 		}
-		if !ti.Equal(tj) {
-			return ti.After(tj)
+		if ti == 2 {
+			return false // undated: preserve publisher order
 		}
-		return entries[i].Loc < entries[j].Loc
+		var xi, xj time.Time
+		if ti == 0 {
+			xi, xj = pubTime(entries[i]), pubTime(entries[j])
+		} else {
+			xi, xj = sitemapTime(entries[i].LastMod), sitemapTime(entries[j].LastMod)
+		}
+		if !xi.Equal(xj) {
+			return xi.After(xj)
+		}
+		return false // never alphabetical URL order
 	})
 }
 
-// sampleSitemapScore estimates how current a sitemap is from a small sample of
-// its entries (and up to three child sitemaps). It uses only declared lastmod
-// values and URL structure - no site names or hardcoded paths.
-func sampleSitemapScore(ctx context.Context, rawURL string) float64 {
+// pubTime returns an entry's declared publication time, if it has a valid one.
+func pubTime(e sitemapEntry) time.Time {
+	t, _ := parseFeedTime(e.News.PublicationDate)
+	return t
+}
+
+// scoreSitemapFreshness estimates how current a sitemap is from a small sample of
+// its entries (and up to three child sitemaps). Recency follows declared
+// publication dates whenever the sample has them: a publication date says when a
+// story appeared, while lastmod only says when a page was touched, and commerce
+// or archive pages churn lastmod constantly without publishing anything. A
+// lastmod-only sample still counts at half weight so sites that never declare
+// publication dates keep working. No site names or hardcoded paths.
+func scoreSitemapFreshness(ctx context.Context, rawURL string) float64 {
 	body, status, err := httpGetPublic(ctx, rawURL, nil, 2*1024*1024)
 	if err != nil || status != 200 {
 		return -1
@@ -289,7 +343,8 @@ func sampleSitemapScore(ctx context.Context, rawURL string) float64 {
 		child := parseSitemapLimited(cb, 20)
 		sm.URLs = append(sm.URLs, child.URLs...)
 	}
-	usable, titled, newest := 0, 0, time.Time{}
+	usable, titled := 0, 0
+	newestPub, newestEdit := time.Time{}, time.Time{}
 	for _, e := range sm.URLs {
 		if sitemapLanguageOK(e.News.Language) && len(titleFromURL(e.Loc)) >= 4 {
 			usable++
@@ -297,23 +352,36 @@ func sampleSitemapScore(ctx context.Context, rawURL string) float64 {
 				titled++
 			}
 		}
-		if t := sitemapEntryTime(e); t.After(newest) {
-			newest = t
+		if t, ok := parseFeedTime(e.News.PublicationDate); ok && t.After(newestPub) {
+			newestPub = t
+		}
+		if t := sitemapTime(e.LastMod); t.After(newestEdit) {
+			newestEdit = t
 		}
 	}
 	score := float64(usable) + float64(titled)
+	// Recency follows publication dates when the sample declares any; otherwise
+	// lastmod stands in, at half strength because it only proves an edit.
+	newest, declared := newestEdit, false
+	if !newestPub.IsZero() {
+		newest, declared = newestPub, true
+	}
 	if !newest.IsZero() {
 		days := time.Since(newest).Hours() / 24
-		score += 200 - days
+		fresh := 200 - days
 		if days > 30 {
-			score -= 100
+			fresh -= 100
 		}
+		if !declared {
+			fresh /= 2
+		}
+		score += fresh
 	}
 	return score
 }
 
-// pickBestSitemap probes candidates in parallel and returns the freshest one.
-func pickBestSitemap(ctx context.Context, candidates []string) string {
+// selectFreshestSitemap probes candidates in parallel and returns the freshest one.
+func selectFreshestSitemap(ctx context.Context, candidates []string) string {
 	if len(candidates) <= 1 {
 		if len(candidates) == 1 {
 			return candidates[0]
@@ -336,7 +404,7 @@ func pickBestSitemap(ctx context.Context, candidates []string) string {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[i] = scored{url: u, score: sampleSitemapScore(ctx, u)}
+			results[i] = scored{url: u, score: scoreSitemapFreshness(ctx, u)}
 		}(i, u)
 	}
 	wg.Wait()
@@ -349,10 +417,10 @@ func pickBestSitemap(ctx context.Context, candidates []string) string {
 	return best
 }
 
-func rowsFromSitemap(ctx context.Context, pageURL string, fields []string) ([]extractRow, []string) {
+func rowsFromSitemapURLs(ctx context.Context, pageURL string, fields []string) ([]extractRow, []string) {
 	var rows []extractRow
 	var warnings []string
-	best := pickBestSitemap(ctx, sitemapCandidates(ctx, pageURL))
+	best := selectFreshestSitemap(ctx, sitemapCandidates(ctx, pageURL))
 	if best == "" {
 		return nil, warnings
 	}
@@ -407,9 +475,17 @@ func rowsFromSitemap(ctx context.Context, pageURL string, fields []string) ([]ex
 					}
 				}
 			}
-			rows = append(rows, extractRow{Values: vals, Evidence: extractEvidence{
-				Method: "sitemap", Source: smURL, Score: 0.85,
-			}})
+			if t := sitemapEntryTime(e); !t.IsZero() {
+				vals["date"] = t.Format(time.RFC3339)
+			}
+			ev := extractEvidence{Method: "sitemap", Source: smURL, Score: 0.85}
+			switch {
+			case !pubTime(e).IsZero():
+				ev.DateSource = "publication"
+			case !sitemapTime(e.LastMod).IsZero():
+				ev.DateSource = "edit"
+			}
+			rows = append(rows, extractRow{Values: vals, Evidence: ev})
 		}
 		if len(rows) > 0 {
 			break
@@ -458,7 +534,7 @@ func collectCMSRows(rows *[]extractRow, v any, fields []string, source string, d
 	}
 }
 
-func rowsFromCMSJSON(ctx context.Context, doc *html.Node, pageURL string, fields []string) ([]extractRow, []string) {
+func rowsFromDeclaredJSON(ctx context.Context, doc *html.Node, pageURL string, fields []string) ([]extractRow, []string) {
 	var rows []extractRow
 	var warnings []string
 	for _, apiURL := range declaredJSONLinks(doc, pageURL) {
@@ -480,9 +556,4 @@ func rowsFromCMSJSON(ctx context.Context, doc *html.Node, pageURL string, fields
 		}
 	}
 	return dedupeRows(rows, fields), warnings
-}
-
-// parseHTMLDocument is shared by the ladder and tests.
-func parseHTMLDocument(s string) (*html.Node, error) {
-	return parseHTML(s)
 }
